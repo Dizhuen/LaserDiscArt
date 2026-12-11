@@ -1,0 +1,35 @@
+name: Build Windows Rust Executable
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: cargo test --release
+
+      - name: Build optimized Windows x64 binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/LaserDiscArt.exe dist/
+          if (Test-Path README.md) { Copy-Item README.md dist/ }
+          Compress-Archive -Path dist/* -DestinationPath LaserDiscArt-win64-rust.zip -Force
+
+      - name: Upload Windows Rust artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaserDiscArt-win64-rust
+          path: LaserDiscArt-win64-rust.zip
+          retention-days: 90
