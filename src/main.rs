@@ -136,7 +136,7 @@ impl LaserDiscApp {
         }
     }
 
-    fn ensure_lut(slot: &mut Option<DiscMaskLut>, size: usize, media: crate::core::DiscMediaType, s: &RenderSettings) -> &DiscMaskLut {
+    fn ensure_lut<'a>(slot: &'a mut Option<DiscMaskLut>, size: usize, media: crate::core::DiscMediaType, s: &RenderSettings) -> &'a DiscMaskLut {
         let rebuild = match slot {
             Some(l) => !l.matches(size, media, s),
             None => true,
