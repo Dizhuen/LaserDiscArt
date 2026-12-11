@@ -4,22 +4,27 @@ use crate::core::{
     builtin_presets, generate_cd_bin_cue, generate_dvd_iso, launch_imgburn,
     DiscPreset, DitheringMode, PreviewMode, RenderSettings, SpiralGeometry,
 };
-use crate::imaging::{build_tone_grid, render_disc_preview_rgba, SourcePhoto};
+use crate::imaging::{
+    build_fast_gray_grid, build_tone_grid, DiscMaskLut, ImageLayer, SourcePhoto,
+};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-const PREVIEW_SIZE: usize = 540;
+const FAST_PREVIEW_SIZE: usize = 320;
+const HQ_PREVIEW_SIZE: usize = 540;
 const EXPORT_SIZE: usize = 2048;
+const HQ_DEBOUNCE_MS: u64 = 280;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LaserDiscArt (Rust) — Генератор образов для ImgBurn / PLDS DU-8A5LH")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([1020.0, 660.0])
+            .with_inner_size([1320.0, 840.0])
+            .with_min_inner_size([1040.0, 680.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -38,10 +43,19 @@ struct LaserDiscApp {
     selected_preset: usize,
     settings: RenderSettings,
     preview_mode: PreviewMode,
-    photo: Option<Arc<SourcePhoto>>,
-    photo_name: String,
+
+    layers: Vec<ImageLayer>,
+    selected_layer: Option<usize>,
+    next_layer_id: u64,
+
     preview_texture: Option<egui::TextureHandle>,
-    preview_dirty: bool,
+    fast_lut: Option<DiscMaskLut>,
+    hq_lut: Option<DiscMaskLut>,
+    fast_dirty: bool,
+    hq_pending: bool,
+    is_hq_shown: bool,
+    last_edit_time: Instant,
+
     status_text: String,
     last_generated_path: Option<PathBuf>,
     export_job: Option<ExportJob>,
@@ -58,47 +72,107 @@ impl LaserDiscApp {
             selected_preset: 0,
             settings,
             preview_mode: PreviewMode::RealisticSurface,
-            photo: None,
-            photo_name: String::new(),
+            layers: Vec::new(),
+            selected_layer: None,
+            next_layer_id: 1,
             preview_texture: None,
-            preview_dirty: true,
-            status_text: "Готово. Загрузите фотографию или включите режим калибровочного диска.".to_string(),
+            fast_lut: None,
+            hq_lut: None,
+            fast_dirty: true,
+            hq_pending: true,
+            is_hq_shown: false,
+            last_edit_time: Instant::now() - Duration::from_secs(1),
+            status_text: "Готово. Добавьте одно или несколько фото (или перетащите в окно). Активный пресет: Akita (DVD+RW).".to_string(),
             last_generated_path: None,
             export_job: None,
         }
     }
 
-    fn current_preset(&self) -> &DiscPreset { &self.presets[self.selected_preset] }
+    fn current_preset(&self) -> &DiscPreset {
+        &self.presets[self.selected_preset]
+    }
 
-    fn load_photo(&mut self, path: PathBuf) {
-        match image::open(&path) {
-            Ok(img) => {
-                let rgba_img = img.to_rgba8();
-                let (w, h) = rgba_img.dimensions();
-                self.photo = Some(Arc::new(SourcePhoto { width: w as usize, height: h as usize, rgba: rgba_img.into_raw() }));
-                self.photo_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("photo").to_string();
-                self.settings.offset_x = 0.0;
-                self.settings.offset_y = 0.0;
-                self.settings.calibration_mode = false;
-                self.preview_dirty = true;
-                self.status_text = format!("Загружено фото: {} ({}×{})", self.photo_name, w, h);
+    fn mark_dirty(&mut self) {
+        self.fast_dirty = true;
+        self.hq_pending = true;
+        self.last_edit_time = Instant::now();
+    }
+
+    fn add_photos(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        let mut last_err = None;
+        for path in paths {
+            match image::open(&path) {
+                Ok(img) => {
+                    let rgba_img = img.to_rgba8();
+                    let (w, h) = rgba_img.dimensions();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("photo").to_string();
+                    let id = self.next_layer_id;
+                    self.next_layer_id += 1;
+                    self.layers.push(ImageLayer {
+                        id,
+                        name,
+                        photo: Arc::new(SourcePhoto { width: w as usize, height: h as usize, rgba: rgba_img.into_raw() }),
+                        visible: true,
+                        scale: 1.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        rotation_deg: 0.0,
+                        mirror_horizontal: false,
+                        opacity: 1.0,
+                    });
+                    self.selected_layer = Some(self.layers.len() - 1);
+                    added += 1;
+                }
+                Err(e) => last_err = Some(format!("Ошибка открытия {}: {e}", path.display())),
             }
-            Err(e) => self.status_text = format!("Ошибка открытия изображения: {e}"),
+        }
+        if added > 0 {
+            self.settings.calibration_mode = false;
+            self.mark_dirty();
+            self.status_text = format!("Добавлено изображений: {added}. Всего слоёв на диске: {}.", self.layers.len());
+        } else if let Some(err) = last_err {
+            self.status_text = err;
         }
     }
 
-    fn rebuild_preview(&mut self, ctx: &egui::Context) {
+    fn ensure_lut(slot: &mut Option<DiscMaskLut>, size: usize, media: crate::core::DiscMediaType, s: &RenderSettings) -> &DiscMaskLut {
+        let rebuild = match slot {
+            Some(l) => !l.matches(size, media, s),
+            None => true,
+        };
+        if rebuild {
+            *slot = Some(DiscMaskLut::build(size, media, s));
+        }
+        slot.as_ref().unwrap()
+    }
+
+    fn rebuild_preview(&mut self, ctx: &egui::Context, high_quality: bool) {
         let media = self.current_preset().media_type;
-        let tone = build_tone_grid(self.photo.as_deref(), PREVIEW_SIZE, media, &self.settings);
-        let rgba = render_disc_preview_rgba(&tone, PREVIEW_SIZE, media, &self.settings, self.preview_mode);
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([PREVIEW_SIZE, PREVIEW_SIZE], &rgba);
+        let size = if high_quality { HQ_PREVIEW_SIZE } else { FAST_PREVIEW_SIZE };
+        let grid = if high_quality {
+            build_tone_grid(&self.layers, size, media, &self.settings)
+        } else {
+            build_fast_gray_grid(&self.layers, size, &self.settings)
+        };
+        let lut = if high_quality {
+            Self::ensure_lut(&mut self.hq_lut, size, media, &self.settings)
+        } else {
+            Self::ensure_lut(&mut self.fast_lut, size, media, &self.settings)
+        };
+        let rgba = lut.render_rgba(&grid, self.preview_mode);
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
         self.preview_texture = Some(ctx.load_texture("disc_preview", color_img, egui::TextureOptions::LINEAR));
-        self.preview_dirty = false;
+        self.fast_dirty = false;
+        self.is_hq_shown = high_quality;
+        if high_quality {
+            self.hq_pending = false;
+        }
     }
 
     fn start_export(&mut self) {
-        if self.photo.is_none() && !self.settings.calibration_mode {
-            self.status_text = "Сначала загрузите фотографию или включите режим калибровочного диска.".to_string();
+        if self.layers.is_empty() && !self.settings.calibration_mode {
+            self.status_text = "Сначала добавьте хотя бы одно изображение или включите режим калибровочного диска.".to_string();
             return;
         }
         let media = self.current_preset().media_type;
@@ -121,15 +195,15 @@ impl LaserDiscApp {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
         let (p_num, p_den, c_flag, res_arc) = (Arc::clone(&progress_num), Arc::clone(&progress_den), Arc::clone(&cancel_flag), Arc::clone(&result));
-        let photo_clone = self.photo.clone();
+        let layers_clone = self.layers.clone();
         let settings_clone = self.settings.clone();
         let path_clone = out_path.clone();
 
-        self.status_text = "Многопоточная генерация образа (Rayon)...".to_string();
+        self.status_text = "Композиция слоёв 2048×2048 и многопоточная генерация образа (Rayon)...".to_string();
         self.export_job = Some(ExportJob { progress_num, progress_den, cancel_flag, result });
 
         thread::spawn(move || {
-            let tone = build_tone_grid(photo_clone.as_deref(), EXPORT_SIZE, media, &settings_clone);
+            let tone = build_tone_grid(&layers_clone, EXPORT_SIZE, media, &settings_clone);
             let outcome = if is_dvd {
                 generate_dvd_iso(&path_clone, &tone, EXPORT_SIZE, media, &settings_clone, &p_num, &p_den, &c_flag)
             } else {
@@ -144,9 +218,13 @@ impl LaserDiscApp {
 
 impl eframe::App for LaserDiscApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Multi-file drag & drop
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if let Some(first) = dropped.into_iter().next() { self.load_photo(first); }
+        if !dropped.is_empty() {
+            self.add_photos(dropped);
+        }
 
+        // Poll background export
         let mut finished = None;
         if let Some(ref job) = self.export_job {
             ctx.request_repaint();
@@ -159,28 +237,46 @@ impl eframe::App for LaserDiscApp {
                 Err(err) => self.status_text = err,
             }
         }
-        if self.preview_dirty { self.rebuild_preview(ctx); }
+
+        // Two-stage zero-lag preview scheduler
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if self.fast_dirty {
+            self.rebuild_preview(ctx, false);
+        }
+        if self.hq_pending {
+            if !pointer_down && self.last_edit_time.elapsed() >= Duration::from_millis(HQ_DEBOUNCE_MS) {
+                self.rebuild_preview(ctx, true);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
 
         let is_busy = self.export_job.is_some();
         let media = self.current_preset().media_type;
         let is_dvd = media.is_dvd();
 
+        // Top Header
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v1.0 (Rust) — Лазерный прожиг фото на CD/DVD");
-                    ui.label(egui::RichText::new("Привод: PLDS DVD+-RW DU-8A5LH (Dell Inspiron) • ImgBurn (ISO / BIN+CUE DAO)").small().weak());
+                    ui.heading("LaserDiscArt v1.1 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • ImgBurn (ISO / BIN+CUE) • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };
                     if ui.button(lbl).clicked() {
                         self.preview_mode = if self.preview_mode == PreviewMode::RealisticSurface { PreviewMode::BinaryMask } else { PreviewMode::RealisticSurface };
-                        self.preview_dirty = true;
+                        self.mark_dirty();
                     }
-                    if ui.add_enabled(!is_busy, egui::Button::new("Загрузить фото...")).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Выберите фотографию").add_filter("Изображения", &["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"]).pick_file() {
-                            self.load_photo(p);
+                    if ui.add_enabled(!is_busy, egui::Button::new("+ Добавить фото...")).clicked() {
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .set_title("Выберите одно или несколько изображений")
+                            .add_filter("Изображения", &["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"])
+                            .pick_files()
+                        {
+                            self.add_photos(paths);
                         }
                     }
                 });
@@ -188,6 +284,7 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(4.0);
         });
 
+        // Bottom Status Bar
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -204,6 +301,7 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(4.0);
         });
 
+        // Left Panel: Disc Preset & Geometry
         egui::SidePanel::left("left_panel").exact_width(320.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(4.0);
@@ -215,7 +313,7 @@ impl eframe::App for LaserDiscApp {
                 if self.selected_preset != prev {
                     let p = self.presets[self.selected_preset].clone();
                     self.settings.apply_preset(&p);
-                    self.preview_dirty = true;
+                    self.mark_dirty();
                 }
                 ui.label(egui::RichText::new(self.current_preset().notes).small().weak());
                 ui.add_space(6.0);
@@ -231,7 +329,7 @@ impl eframe::App for LaserDiscApp {
 
                 ui.add_space(8.0);
                 ui.strong("2. Геометрия спирали и калибровка");
-                if ui.checkbox(&mut self.settings.calibration_mode, "Режим калибровочного диска (лучи + кольца)").changed() { self.preview_dirty = true; }
+                if ui.checkbox(&mut self.settings.calibration_mode, "Режим калибровочного диска (лучи + кольца)").changed() { self.mark_dirty(); }
                 let mut changed = false;
                 egui::Grid::new("geo_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     ui.label("Внутр. радиус (мм):");
@@ -261,32 +359,99 @@ impl eframe::App for LaserDiscApp {
                     changed |= ui.add(egui::DragValue::new(&mut self.settings.pitch_quadratic).speed(1e-6).max_decimals(7)).changed();
                     changed |= ui.add(egui::DragValue::new(&mut self.settings.pitch_cubic).speed(1e-6).max_decimals(7)).changed();
                 });
-                if changed { self.preview_dirty = true; }
+                if changed { self.mark_dirty(); }
                 ui.add_space(8.0);
                 ui.strong("Рекомендации для PLDS DU-8A5LH:");
-                ui.label(egui::RichText::new("• Лучший контраст: однослойный DVD-R AZO.\n• Скорость в ImgBurn: 4x (DVD), 8x (CD-R).\n• Режим: Write image file to disc (DAO).\n• Не используйте DVD±R DL и DVD-RAM.").small().weak());
+                ui.label(egui::RichText::new("• Akita DVD+RW (RICOHJPN-W11-01): перезапись в ImgBurn на 4x.\n• Для максимального контраста: DVD-R AZO (4x).\n• Режим: Write image file to disc (DAO).\n• Не используйте DVD±R DL и DVD-RAM.").small().weak());
             });
         });
 
-        egui::SidePanel::right("right_panel").exact_width(330.0).show(ctx, |ui| {
+        // Right Panel: Multi-Image Layers, Tone & Export
+        egui::SidePanel::right("right_panel").exact_width(350.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.strong("3. Расположение фото");
-                let mut changed = false;
-                changed |= ui.add(egui::Slider::new(&mut self.settings.scale, 0.2..=3.5).text("Масштаб")).changed();
-                changed |= ui.add(egui::Slider::new(&mut self.settings.rotation_deg, -180.0..=180.0).text("Поворот (°)")).changed();
                 ui.horizontal(|ui| {
-                    if ui.button("Сбросить позицию").clicked() {
-                        self.settings.scale = 1.0; self.settings.rotation_deg = 0.0;
-                        self.settings.offset_x = 0.0; self.settings.offset_y = 0.0;
-                        self.settings.mirror_horizontal = false; changed = true;
-                    }
-                    changed |= ui.checkbox(&mut self.settings.mirror_horizontal, "Отразить").changed();
+                    ui.strong(format!("3. Слои изображений ({})", self.layers.len()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.layers.is_empty() && ui.small_button("Очистить").clicked() {
+                            self.layers.clear();
+                            self.selected_layer = None;
+                            self.mark_dirty();
+                        }
+                    });
                 });
 
+                let mut changed = false;
+                let mut move_up: Option<usize> = None;
+                let mut move_down: Option<usize> = None;
+                let mut remove_idx: Option<usize> = None;
+
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    if self.layers.is_empty() {
+                        ui.label(egui::RichText::new("Нет слоёв. Нажмите «+ Добавить фото...» или перетащите сразу несколько файлов.").small().weak());
+                    } else {
+                        egui::ScrollArea::vertical().id_salt("layers_scroll").max_height(130.0).show(ui, |ui| {
+                            // Display top-most layer first
+                            for idx in (0..self.layers.len()).rev() {
+                                let is_sel = self.selected_layer == Some(idx);
+                                ui.horizontal(|ui| {
+                                    changed |= ui.checkbox(&mut self.layers[idx].visible, "").changed();
+                                    let short_name = if self.layers[idx].name.chars().count() > 20 {
+                                        format!("{}…", self.layers[idx].name.chars().take(19).collect::<String>())
+                                    } else {
+                                        self.layers[idx].name.clone()
+                                    };
+                                    if ui.selectable_label(is_sel, short_name).clicked() {
+                                        self.selected_layer = Some(idx);
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() { remove_idx = Some(idx); }
+                                        if idx > 0 && ui.small_button("▼").clicked() { move_down = Some(idx); }
+                                        if idx + 1 < self.layers.len() && ui.small_button("▲").clicked() { move_up = Some(idx); }
+                                    });
+                                });
+                            }
+                        });
+                    }
+                });
+
+                if let Some(i) = move_up {
+                    self.layers.swap(i, i + 1);
+                    if self.selected_layer == Some(i) { self.selected_layer = Some(i + 1); }
+                    changed = true;
+                } else if let Some(i) = move_down {
+                    self.layers.swap(i, i - 1);
+                    if self.selected_layer == Some(i) { self.selected_layer = Some(i - 1); }
+                    changed = true;
+                } else if let Some(i) = remove_idx {
+                    self.layers.remove(i);
+                    self.selected_layer = if self.layers.is_empty() { None } else { Some(i.min(self.layers.len() - 1)) };
+                    changed = true;
+                }
+
+                // Active layer transform controls
+                if let Some(sel) = self.selected_layer {
+                    if let Some(layer) = self.layers.get_mut(sel) {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(format!("Активный слой: {}", layer.name)).small().strong());
+                        changed |= ui.add(egui::Slider::new(&mut layer.scale, 0.15..=3.5).text("Масштаб")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut layer.rotation_deg, -180.0..=180.0).text("Поворот (°)")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut layer.opacity, 0.05..=1.0).text("Прозрачность")).changed();
+                        ui.horizontal(|ui| {
+                            if ui.button("Сбросить слой").clicked() {
+                                layer.scale = 1.0; layer.rotation_deg = 0.0;
+                                layer.offset_x = 0.0; layer.offset_y = 0.0;
+                                layer.mirror_horizontal = false; layer.opacity = 1.0;
+                                changed = true;
+                            }
+                            changed |= ui.checkbox(&mut layer.mirror_horizontal, "Отразить").changed();
+                        });
+                    }
+                }
+
                 ui.add_space(8.0);
-                ui.strong("4. Тон и дизеринг");
-                egui::ComboBox::from_id_salt("dither_combo").width(305.0).selected_text(match self.settings.dithering {
+                ui.strong("4. Общий тон и дизеринг");
+                egui::ComboBox::from_id_salt("dither_combo").width(325.0).selected_text(match self.settings.dithering {
                     DitheringMode::FloydSteinberg => "Floyd-Steinberg (для фото)",
                     DitheringMode::Atkinson => "Atkinson (чёткие детали)",
                     DitheringMode::Bayer4x4 => "Bayer 4×4 (регулярный растр)",
@@ -313,14 +478,14 @@ impl eframe::App for LaserDiscApp {
                 } else {
                     ui.checkbox(&mut self.settings.use_circ_precomp, "CD: прекомпенсация CIRC (ECMA-130)");
                 }
-                if changed { self.preview_dirty = true; }
+                if changed { self.mark_dirty(); }
 
                 ui.add_space(10.0);
-                if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("Создать образ для ImgBurn...").strong()).min_size(egui::vec2(305.0, 36.0))).clicked() {
+                if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("Создать образ для ImgBurn...").strong()).min_size(egui::vec2(325.0, 36.0))).clicked() {
                     self.start_export();
                 }
                 ui.add_space(6.0);
-                if ui.add_enabled(!is_busy && self.last_generated_path.is_some(), egui::Button::new("Открыть последний образ в ImgBurn").min_size(egui::vec2(305.0, 30.0))).clicked() {
+                if ui.add_enabled(!is_busy && self.last_generated_path.is_some(), egui::Button::new("Открыть последний образ в ImgBurn").min_size(egui::vec2(325.0, 30.0))).clicked() {
                     if let Some(ref p) = self.last_generated_path {
                         match launch_imgburn(p, media) { Ok(m) | Err(m) => self.status_text = m }
                     }
@@ -328,25 +493,32 @@ impl eframe::App for LaserDiscApp {
             });
         });
 
+        // Center Panel: Interactive Disc Preview Canvas
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let side = avail.x.min(avail.y).max(200.0);
             ui.centered_and_justified(|ui| {
                 if let Some(ref tex) = self.preview_texture {
                     let resp = ui.add(egui::Image::new((tex.id(), egui::vec2(side, side))).sense(egui::Sense::drag()));
-                    if !self.settings.calibration_mode && self.photo.is_some() {
-                        if resp.dragged() {
-                            let d = resp.drag_delta();
-                            self.settings.offset_x = (self.settings.offset_x + d.x / (side * 0.5)).clamp(-1.5, 1.5);
-                            self.settings.offset_y = (self.settings.offset_y + d.y / (side * 0.5)).clamp(-1.5, 1.5);
-                            self.preview_dirty = true;
-                        }
-                        if resp.hovered() {
-                            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                            if scroll.abs() > 0.1 {
-                                let factor = if scroll > 0.0 { 1.07 } else { 1.0 / 1.07 };
-                                self.settings.scale = (self.settings.scale * factor).clamp(0.2, 3.5);
-                                self.preview_dirty = true;
+                    if !self.settings.calibration_mode {
+                        if let Some(sel) = self.selected_layer {
+                            if let Some(layer) = self.layers.get_mut(sel) {
+                                let mut moved = false;
+                                if resp.dragged() {
+                                    let d = resp.drag_delta();
+                                    layer.offset_x = (layer.offset_x + d.x / (side * 0.5)).clamp(-1.8, 1.8);
+                                    layer.offset_y = (layer.offset_y + d.y / (side * 0.5)).clamp(-1.8, 1.8);
+                                    moved = true;
+                                }
+                                if resp.hovered() {
+                                    let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                                    if scroll.abs() > 0.1 {
+                                        let factor = if scroll > 0.0 { 1.07 } else { 1.0 / 1.07 };
+                                        layer.scale = (layer.scale * factor).clamp(0.15, 3.5);
+                                        moved = true;
+                                    }
+                                }
+                                if moved { self.mark_dirty(); }
                             }
                         }
                     }
@@ -366,8 +538,7 @@ fn configure_windows_cyrillic_font(ctx: &egui::Context) {
             return;
         }
     }
-}
-
+                                                       }
 mod core {
     use rayon::prelude::*;
     use std::fs::File;
@@ -407,6 +578,21 @@ mod core {
 
     pub fn builtin_presets() -> Vec<DiscPreset> {
         vec![
+            DiscPreset {
+                id: "akita-dvdrw-ricohjpn-w11-01",
+                name: "Akita (DVD+RW, RICOHJPN-W11-01)",
+                media_type: DiscMediaType::DvdPlusR,
+                total_sectors: 2_295_104,
+                usable_sectors: 2_295_104,
+                inner_radius_mm: 24.0,
+                outer_radius_mm: 58.005291,
+                channel_bit_length_nm: 133.33,
+                linear_velocity_mm_s: 0.0,
+                pitch_linear: 0.0,
+                pitch_quadratic: 0.0,
+                pitch_cubic: 0.0,
+                notes: "Ваш диск Akita DVD+RW (MID: RICOHJPN-W11-01, ECMA-337, 2 295 104 сектора, 0.74 мкм/дорожка, PSN 0x030000). Многоразовая запись в ImgBurn на 4x.",
+            },
             DiscPreset { id: "verbatim-dvdr-azo-43533", name: "Verbatim DVD-R AZO (43533) — лучший контраст", media_type: DiscMediaType::DvdMinusR, total_sectors: 2_297_888, usable_sectors: 2_297_888, inner_radius_mm: 23.9914606277, outer_radius_mm: 57.9648936579, channel_bit_length_nm: 133.33, linear_velocity_mm_s: 0.0, pitch_linear: -3.9256854319227684e-5, pitch_quadratic: 6.964795915429915e-5, pitch_cubic: -4.670918950137523e-5, notes: "Откалиброванный профиль для тёмно-фиолетового красителя AZO. Скорость ImgBurn: 4x." },
             DiscPreset { id: "standard-dvdr-12cm", name: "Стандартный DVD-R 12 см (ECMA-359, 4.7 ГБ)", media_type: DiscMediaType::DvdMinusR, total_sectors: 2_298_496, usable_sectors: 2_297_888, inner_radius_mm: 24.0, outer_radius_mm: 58.0, channel_bit_length_nm: 133.33, linear_velocity_mm_s: 0.0, pitch_linear: 0.0, pitch_quadratic: 0.0, pitch_cubic: 0.0, notes: "Номинальная геометрия ECMA-359. Рекомендуется калибровочный прожиг." },
             DiscPreset { id: "standard-dvdplusr-12cm", name: "Стандартный DVD+R 12 см (ECMA-349, 4.7 ГБ)", media_type: DiscMediaType::DvdPlusR, total_sectors: 2_295_104, usable_sectors: 2_295_104, inner_radius_mm: 24.0, outer_radius_mm: 57.95, channel_bit_length_nm: 133.33, linear_velocity_mm_s: 0.0, pitch_linear: 0.0, pitch_quadratic: 0.0, pitch_cubic: 0.0, notes: "Точный лимит секторов DVD+R (2 295 104, кратно 16)." },
@@ -418,8 +604,7 @@ mod core {
 
     #[derive(Debug, Clone)]
     pub struct RenderSettings {
-        pub scale: f32, pub offset_x: f32, pub offset_y: f32, pub rotation_deg: f32,
-        pub brightness: f32, pub contrast: f32, pub gamma: f32, pub invert: bool, pub mirror_horizontal: bool,
+        pub brightness: f32, pub contrast: f32, pub gamma: f32, pub invert: bool,
         pub dithering: DitheringMode, pub cd_four_level: bool, pub calibration_mode: bool,
         pub inner_radius_mm: f64, pub outer_radius_mm: f64, pub total_sectors: usize, pub usable_sectors: usize,
         pub channel_bit_length_nm: f64, pub linear_velocity_mm_s: f64,
@@ -431,15 +616,14 @@ mod core {
     impl RenderSettings {
         pub fn from_preset(p: &DiscPreset) -> Self {
             Self {
-                scale: 1.0, offset_x: 0.0, offset_y: 0.0, rotation_deg: 0.0,
-                brightness: 0.0, contrast: 10.0, gamma: 1.0, invert: false, mirror_horizontal: false,
+                brightness: 0.0, contrast: 10.0, gamma: 1.0, invert: false,
                 dithering: DitheringMode::FloydSteinberg, cd_four_level: false, calibration_mode: false,
                 inner_radius_mm: p.inner_radius_mm, outer_radius_mm: p.outer_radius_mm,
                 total_sectors: p.total_sectors, usable_sectors: p.usable_sectors,
                 channel_bit_length_nm: p.channel_bit_length_nm, linear_velocity_mm_s: p.linear_velocity_mm_s,
                 pitch_linear: p.pitch_linear, pitch_quadratic: p.pitch_quadratic, pitch_cubic: p.pitch_cubic,
                 coverage_percent: 100.0, use_dsv_bridge: true, include_iso9660: true,
-                volume_label: "LASER_DISC_ART".to_string(), use_circ_precomp: true,
+                volume_label: "AKITA_DISC_ART".to_string(), use_circ_precomp: true,
             }
         }
         pub fn apply_preset(&mut self, p: &DiscPreset) {
@@ -554,7 +738,7 @@ mod core {
         fill_ascii(&mut buf, pvd + 190, 128, label);
         fill_ascii(&mut buf, pvd + 318, 128, "LASERDISCART RUST ENGINE");
         fill_ascii(&mut buf, pvd + 446, 128, "PLDS DU-8A5LH / IMGBURN");
-        fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 1.0");
+        fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 1.1");
         buf[pvd + 813..pvd + 829].copy_from_slice(b"2026121100000000");
         buf[pvd + 830..pvd + 846].copy_from_slice(b"2026121100000000");
         buf[pvd + 881] = 0x01;
@@ -730,6 +914,17 @@ mod core {
             assert_eq!(offs[2047], 35480);
         }
         #[test]
+        fn test_akita_preset_geometry() {
+            let presets = builtin_presets();
+            let akita = &presets[0];
+            assert_eq!(akita.id, "akita-dvdrw-ricohjpn-w11-01");
+            assert_eq!(akita.total_sectors, 2_295_104);
+            assert_eq!(akita.total_sectors % 16, 0);
+            let s = RenderSettings::from_preset(akita);
+            let g = SpiralGeometry::new(akita.media_type, &s);
+            assert!((g.avg_pitch_um() - 0.7400).abs() < 0.0005);
+        }
+        #[test]
         fn test_circ_alignment() {
             let mut comp = CdCircPreCompensator::new();
             let mut out = [0u8; 24];
@@ -743,12 +938,158 @@ mod core {
 
 mod imaging {
     use crate::core::{DiscMediaType, DitheringMode, PreviewMode, RenderSettings};
+    use std::sync::Arc;
+
     const BAYER_4X4: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
+
     pub struct SourcePhoto { pub width: usize, pub height: usize, pub rgba: Vec<u8> }
 
-    pub fn build_tone_grid(photo: Option<&SourcePhoto>, grid_size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Vec<u8> {
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    pub struct ImageLayer {
+        pub id: u64,
+        pub name: String,
+        pub photo: Arc<SourcePhoto>,
+        pub visible: bool,
+        pub scale: f32,
+        pub offset_x: f32,
+        pub offset_y: f32,
+        pub rotation_deg: f32,
+        pub mirror_horizontal: bool,
+        pub opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LutPixel {
+        kind: u8, // 0=transparent, 1=hub, 2=unburned rim, 3=data zone, 4=guide ring
+        grid_idx: u32,
+        sheen: u8,
+    }
+
+    /// Precomputed optical disc geometry + specular sheen table for <1.5 ms interactive preview frames.
+    pub struct DiscMaskLut {
+        size: usize,
+        media_type: DiscMediaType,
+        r_in: f64,
+        r_out: f64,
+        cov: f32,
+        pixels: Vec<LutPixel>,
+    }
+
+    impl DiscMaskLut {
+        pub fn matches(&self, size: usize, media_type: DiscMediaType, s: &RenderSettings) -> bool {
+            self.size == size
+                && self.media_type == media_type
+                && (self.r_in - s.inner_radius_mm).abs() < 1e-6
+                && (self.r_out - s.outer_radius_mm).abs() < 1e-6
+                && (self.cov - s.coverage_percent).abs() < 1e-3
+        }
+
+        pub fn build(size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Self {
+            let mut pixels = vec![LutPixel { kind: 0, grid_idx: 0, sheen: 0 }; size * size];
+            let half = (size as f64) * 0.5;
+            let mm_per_px = 60.0 / half;
+            let (data_in, data_out) = (s.inner_radius_mm, s.outer_radius_mm);
+            let cov_r = (data_in * data_in + (data_out * data_out - data_in * data_in) * (s.coverage_percent as f64 / 100.0)).sqrt();
+
+            for y in 0..size {
+                let y_mm = (half - y as f64) * mm_per_px;
+                for x in 0..size {
+                    let x_mm = (x as f64 - half) * mm_per_px;
+                    let r = (x_mm * x_mm + y_mm * y_mm).sqrt();
+                    let idx = y * size + x;
+                    if r > 60.0 || r < 7.5 { continue; }
+                    if r < 22.0 {
+                        let v = if (16.5..=17.3).contains(&r) { 110u8 } else { 42u8 };
+                        pixels[idx] = LutPixel { kind: 1, grid_idx: 0, sheen: v };
+                        continue;
+                    }
+                    let sheen = ((0.5 + 0.5 * (2.0 * y_mm.atan2(x_mm) - 0.8).cos()) * 255.0) as u8;
+                    if (r - data_in).abs() < 0.3 || (r - data_out).abs() < 0.3 {
+                        pixels[idx] = LutPixel { kind: 4, grid_idx: 0, sheen };
+                        continue;
+                    }
+                    let gx = (half + (x_mm / data_out) * half) as isize;
+                    let gy = (half - (y_mm / data_out) * half) as isize;
+                    if r >= data_in && r <= cov_r && gx >= 0 && gx < size as isize && gy >= 0 && gy < size as isize {
+                        pixels[idx] = LutPixel { kind: 3, grid_idx: ((gy as usize) * size + (gx as usize)) as u32, sheen };
+                    } else {
+                        pixels[idx] = LutPixel { kind: 2, grid_idx: 0, sheen };
+                    }
+                }
+            }
+            Self { size, media_type, r_in: s.inner_radius_mm, r_out: s.outer_radius_mm, cov: s.coverage_percent, pixels }
+        }
+
+        pub fn render_rgba(&self, tone_grid: &[u8], preview_mode: PreviewMode) -> Vec<u8> {
+            let mut rgba = vec![0u8; self.size * self.size * 4];
+            let is_cd = self.media_type == DiscMediaType::CdR;
+            let binary = preview_mode == PreviewMode::BinaryMask;
+
+            for (i, lp) in self.pixels.iter().enumerate() {
+                let p = i * 4;
+                match lp.kind {
+                    0 => {}
+                    1 => {
+                        let v = lp.sheen;
+                        rgba[p] = v; rgba[p + 1] = v + 6; rgba[p + 2] = v + 12; rgba[p + 3] = 215;
+                    }
+                    4 => {
+                        rgba[p] = 120; rgba[p + 1] = 190; rgba[p + 2] = 255; rgba[p + 3] = 255;
+                    }
+                    2 => {
+                        if binary {
+                            rgba[p] = 48; rgba[p + 1] = 38; rgba[p + 2] = 35; rgba[p + 3] = 255;
+                        } else {
+                            let s = lp.sheen as u32;
+                            if is_cd {
+                                rgba[p] = (46 + (s * 24) / 255) as u8;
+                                rgba[p + 1] = (96 + (s * 24) / 255) as u8;
+                                rgba[p + 2] = (115 + (s * 32) / 255) as u8;
+                            } else {
+                                rgba[p] = (68 + (s * 24) / 255) as u8;
+                                rgba[p + 1] = (44 + (s * 24) / 255) as u8;
+                                rgba[p + 2] = (112 + (s * 32) / 255) as u8;
+                            }
+                            rgba[p + 3] = 255;
+                        }
+                    }
+                    _ => {
+                        let tone = tone_grid[lp.grid_idx as usize];
+                        if binary {
+                            rgba[p] = tone; rgba[p + 1] = tone; rgba[p + 2] = tone; rgba[p + 3] = 255;
+                        } else {
+                            let t = tone as u32;
+                            let s = lp.sheen as u32;
+                            if is_cd {
+                                rgba[p] = (34 + (t * 92) / 255 + (s * 32) / 255).min(255) as u8;
+                                rgba[p + 1] = (86 + (t * 104) / 255 + (s * 34) / 255).min(255) as u8;
+                                rgba[p + 2] = (112 + (t * 98) / 255 + (s * 30) / 255).min(255) as u8;
+                            } else {
+                                rgba[p] = (58 + (t * 118) / 255 + (s * 28) / 255).min(255) as u8;
+                                rgba[p + 1] = (34 + (t * 102) / 255 + (s * 26) / 255).min(255) as u8;
+                                rgba[p + 2] = (108 + (t * 108) / 255 + (s * 36) / 255).min(255) as u8;
+                            }
+                            rgba[p + 3] = 255;
+                        }
+                    }
+                }
+            }
+            rgba
+        }
+    }
+
+    /// Fast non-dithered grayscale preview for zero-lag dragging/zooming/sliding.
+    pub fn build_fast_gray_grid(layers: &[ImageLayer], grid_size: usize, s: &RenderSettings) -> Vec<u8> {
         if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
-        let gray = rasterize_grayscale(photo, grid_size, s);
+        let gray = composite_layers_grayscale(layers, grid_size, s);
+        gray.into_iter().map(|v| v.clamp(0.0, 255.0) as u8).collect()
+    }
+
+    /// Full-quality dithered tone grid (used after interaction settles and for ISO/BIN export).
+    pub fn build_tone_grid(layers: &[ImageLayer], grid_size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Vec<u8> {
+        if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
+        let gray = composite_layers_grayscale(layers, grid_size, s);
         let levels = if media_type == DiscMediaType::CdR && s.cd_four_level { 4 } else { 2 };
         quantize_and_dither(&gray, grid_size, s.dithering, levels)
     }
@@ -777,43 +1118,68 @@ mod imaging {
         grid
     }
 
-    fn rasterize_grayscale(photo: Option<&SourcePhoto>, size: usize, s: &RenderSettings) -> Vec<f32> {
-        let mut gray = vec![0.0f32; size * size];
-        let Some(src) = photo else { return gray; };
-        let half = (size as f64) * 0.5;
-        let inv_scale = ((src.width.min(src.height) as f64) / (size as f64)) / (s.scale.max(0.05) as f64);
-        let rad = -(s.rotation_deg as f64).to_radians();
-        let (cos_a, sin_a) = (rad.cos(), rad.sin());
-        let (off_x, off_y) = ((s.offset_x as f64) * half, (s.offset_y as f64) * half);
-        let brightness = (s.brightness as f64) / 100.0;
-        let contrast = ((100.0 + s.contrast as f64) / 100.0).powi(2);
-        let inv_gamma = 1.0 / (s.gamma as f64).clamp(0.2, 4.0);
-        let r_in_sq = (s.inner_radius_mm / s.outer_radius_mm).powi(2);
-        let (sw, sh) = (src.width as isize, src.height as isize);
-        for y in 0..size {
-            let ny = (y as f64 - half) / half;
-            for x in 0..size {
-                let nx = (x as f64 - half) / half;
-                let r_sq = nx * nx + ny * ny;
-                if r_sq < r_in_sq || r_sq > 1.0 { continue; }
-                let mut dx = (x as f64 - half) - off_x;
-                let dy = (y as f64 - half) - off_y;
-                if s.mirror_horizontal { dx = -dx; }
-                let ix = ((dx * cos_a - dy * sin_a) * inv_scale + (src.width as f64) * 0.5).floor() as isize;
-                let iy = ((dx * sin_a + dy * cos_a) * inv_scale + (src.height as f64) * 0.5).floor() as isize;
-                if ix < 0 || ix >= sw || iy < 0 || iy >= sh { continue; }
-                let idx = ((iy as usize) * src.width + (ix as usize)) * 4;
-                let mut lum = (0.2126 * src.rgba[idx] as f64 + 0.7152 * src.rgba[idx + 1] as f64 + 0.0722 * src.rgba[idx + 2] as f64) * (src.rgba[idx + 3] as f64 / 65025.0);
-                lum = ((lum - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0).powf(inv_gamma);
-                if s.invert { lum = 1.0 - lum; }
-                gray[y * size + x] = (lum * 255.0) as f32;
+    fn composite_layers_grayscale(layers: &[ImageLayer], size: usize, s: &RenderSettings) -> Vec<f32> {
+        let mut comp = vec![0.0f32; size * size];
+        if layers.is_empty() { return comp; }
+
+        let half = (size as f32) * 0.5;
+        let r_in_sq = ((s.inner_radius_mm / s.outer_radius_mm) as f32).powi(2);
+
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.001 { continue; }
+            let src = &layer.photo;
+            let sw = src.width as isize;
+            let sh = src.height as isize;
+            let inv_scale = ((src.width.min(src.height) as f32) / (size as f32)) / layer.scale.max(0.05);
+            let rad = -layer.rotation_deg.to_radians();
+            let (cos_a, sin_a) = (rad.cos() * inv_scale, rad.sin() * inv_scale);
+            let (off_x, off_y) = (layer.offset_x * half, layer.offset_y * half);
+            let half_sw = (src.width as f32) * 0.5;
+            let half_sh = (src.height as f32) * 0.5;
+            let mirror = layer.mirror_horizontal;
+            let layer_op = layer.opacity;
+
+            for y in 0..size {
+                let ny = (y as f32 - half) / half;
+                let ny_sq = ny * ny;
+                let dy = (y as f32 - half) - off_y;
+                let row_off = y * size;
+                for x in 0..size {
+                    let nx = (x as f32 - half) / half;
+                    let r_sq = nx * nx + ny_sq;
+                    if r_sq < r_in_sq || r_sq > 1.0 { continue; }
+                    let mut dx = (x as f32 - half) - off_x;
+                    if mirror { dx = -dx; }
+                    let ix = (dx * cos_a - dy * sin_a + half_sw).floor() as isize;
+                    let iy = (dx * sin_a + dy * cos_a + half_sh).floor() as isize;
+                    if ix < 0 || ix >= sw || iy < 0 || iy >= sh { continue; }
+                    let idx = ((iy as usize) * src.width + (ix as usize)) * 4;
+                    let alpha = (src.rgba[idx + 3] as f32 / 255.0) * layer_op;
+                    if alpha <= 0.001 { continue; }
+                    let lum = (0.2126 * src.rgba[idx] as f32 + 0.7152 * src.rgba[idx + 1] as f32 + 0.0722 * src.rgba[idx + 2] as f32) / 255.0;
+                    let dst = &mut comp[row_off + x];
+                    *dst = lum * alpha + (*dst) * (1.0 - alpha);
+                }
             }
         }
-        gray
+
+        // Apply global tone curve once
+        let brightness = s.brightness / 100.0;
+        let contrast = ((100.0 + s.contrast) / 100.0).powi(2);
+        let inv_gamma = 1.0 / s.gamma.clamp(0.2, 4.0);
+        let invert = s.invert;
+        for v in &mut comp {
+            let mut lum = ((*v - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0).powf(inv_gamma);
+            if invert { lum = 1.0 - lum; }
+            *v = lum * 255.0;
+        }
+        comp
     }
 
     #[inline]
-    fn quantize_val(v: f32, step: f32) -> u8 { ((v.clamp(0.0, 255.0) / step).round() * step).clamp(0.0, 255.0) as u8 }
+    fn quantize_val(v: f32, step: f32) -> u8 {
+        ((v.clamp(0.0, 255.0) / step).round() * step).clamp(0.0, 255.0) as u8
+    }
 
     fn quantize_and_dither(gray: &[f32], size: usize, mode: DitheringMode, levels: usize) -> Vec<u8> {
         let mut out = vec![0u8; size * size];
@@ -858,52 +1224,4 @@ mod imaging {
         }
         out
     }
-
-    pub fn render_disc_preview_rgba(tone_grid: &[u8], size: usize, media_type: DiscMediaType, s: &RenderSettings, preview_mode: PreviewMode) -> Vec<u8> {
-        let mut rgba = vec![0u8; size * size * 4];
-        let half = (size as f64) * 0.5;
-        let mm_per_px = 60.0 / half;
-        let (data_in, data_out) = (s.inner_radius_mm, s.outer_radius_mm);
-        let cov_r = (data_in * data_in + (data_out * data_out - data_in * data_in) * (s.coverage_percent as f64 / 100.0)).sqrt();
-        let is_cd = media_type == DiscMediaType::CdR;
-        for y in 0..size {
-            let y_mm = (half - y as f64) * mm_per_px;
-            for x in 0..size {
-                let x_mm = (x as f64 - half) * mm_per_px;
-                let r = (x_mm * x_mm + y_mm * y_mm).sqrt();
-                let p = (y * size + x) * 4;
-                if r > 60.0 || r < 7.5 { continue; }
-                if r < 22.0 {
-                    let v = if (16.5..=17.3).contains(&r) { 110u8 } else { 42u8 };
-                    rgba[p] = v; rgba[p + 1] = v + 6; rgba[p + 2] = v + 12; rgba[p + 3] = 215;
-                    continue;
-                }
-                let gx = (half + (x_mm / data_out) * half) as isize;
-                let gy = (half - (y_mm / data_out) * half) as isize;
-                let in_data = r >= data_in && r <= cov_r;
-                let tone = if in_data && gx >= 0 && gx < size as isize && gy >= 0 && gy < size as isize { tone_grid[(gy as usize) * size + (gx as usize)] } else { 0 };
-                if preview_mode == PreviewMode::BinaryMask {
-                    if !in_data { rgba[p] = 48; rgba[p + 1] = 38; rgba[p + 2] = 35; rgba[p + 3] = 255; }
-                    else { rgba[p] = tone; rgba[p + 1] = tone; rgba[p + 2] = tone; rgba[p + 3] = 255; }
-                    continue;
-                }
-                let sheen = 0.5 + 0.5 * (2.0 * y_mm.atan2(x_mm) - 0.8).cos();
-                let t = (tone as f64) / 255.0;
-                let (mut cr, mut cg, mut cb) = if !in_data {
-                    if is_cd { (46.0 + sheen * 24.0, 96.0 + sheen * 24.0, 115.0 + sheen * 32.0) }
-                    else { (68.0 + sheen * 24.0, 44.0 + sheen * 24.0, 112.0 + sheen * 32.0) }
-                } else if is_cd {
-                    (34.0 + t * 92.0 + sheen * 32.0, 86.0 + t * 104.0 + sheen * 34.0, 112.0 + t * 98.0 + sheen * 30.0)
-                } else {
-                    (58.0 + t * 118.0 + sheen * 28.0, 34.0 + t * 102.0 + sheen * 26.0, 108.0 + t * 108.0 + sheen * 36.0)
-                };
-                if (r - data_in).abs() < 0.25 || (r - data_out).abs() < 0.25 { cr = 120.0; cg = 190.0; cb = 255.0; }
-                rgba[p] = cr.clamp(0.0, 255.0) as u8;
-                rgba[p + 1] = cg.clamp(0.0, 255.0) as u8;
-                rgba[p + 2] = cb.clamp(0.0, 255.0) as u8;
-                rgba[p + 3] = 255;
-            }
         }
-        rgba
-    }
-                      }
