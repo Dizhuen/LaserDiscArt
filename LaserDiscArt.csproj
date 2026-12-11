@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>LaserDiscArt</AssemblyName>
+    <RootNamespace>LaserDiscArt</RootNamespace>
+    <Version>1.0.0</Version>
+    <Authors>Dizhuen</Authors>
+    <Description>ImgBurn-compatible optical disc data-side laser image generator (DVD-R/DVD+R ISO &amp; CD-R BIN/CUE) tuned for PLDS DVD+-RW DU-8A5LH.</Description>
+  </PropertyGroup>
+
+</Project>
