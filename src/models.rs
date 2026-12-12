@@ -14,9 +14,9 @@ pub enum CalibrationPatternMode {
 impl CalibrationPatternMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MultiZoneSpokes => "Этап 2B: Точная мишень 10 колец (4/12/36 лучей)",
-            Self::CoarsePitchSweep => "Этап 2A: Веер поиска шага (8 колец-верньеров)",
-            Self::VerificationGrid => "Этап 2C: Проверочная сетка (0.5° + контраст)",
+            Self::MultiZoneSpokes => "Этап 2B: Двухгармоническая мишень Vernier v7.0 (m=2 + m=8 + клин)",
+            Self::CoarsePitchSweep => "Этап 2A: Веер поиска шага v7.0 (исправленный, 8 колец)",
+            Self::VerificationGrid => "Этап 2C: Проверочная сетка 1:1 (0.5° + контраст)",
         }
     }
 }
