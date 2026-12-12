@@ -106,7 +106,8 @@ pub fn run_auto_calibration(
     use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
     use scsi::platform::{HighPriorityGuard, OpticalDrive};
     use solver::{
-        disambiguate_period_harmonic, extract_burst_phase, percentile, solve_full_poly_lm,
+        combine_bidirectional_phase, disambiguate_period_harmonic, extract_burst_phase,
+        extract_validated_phase_spline, percentile, predict_next_safe_lba, solve_full_poly_lm,
         solve_full_poly_lm_warm, solve_stage1_coherence, unwrap_and_fit_uv, PhaseObs,
         NOMINAL_B_MM, NOMINAL_B_NM, SEC_MM_NOM,
     };
@@ -119,12 +120,22 @@ pub fn run_auto_calibration(
     set_stage(progress, 0.02, format!("Открытие привода {drive_letter}..."));
     let mut drv = OpticalDrive::open(drive_letter)?;
     let model = drv.inquiry_model();
+    let phys_info = drv.read_dvd_physical_info();
+    let phys_sectors = phys_info
+        .as_ref()
+        .map(|p| p.data_end_psn.saturating_sub(p.data_start_psn).saturating_add(1) as usize)
+        .unwrap_or(0);
+    let media_tag = phys_info
+        .as_ref()
+        .map(|p| format!(" • {}", p.media_id))
+        .unwrap_or_default();
     let total_sectors = match drv.read_capacity() {
         Ok(c) if c > 200_000 => c,
-        _ => fallback_sectors.max(2_295_104),
+        _ => if phys_sectors > 200_000 { phys_sectors } else { fallback_sectors.max(2_295_104) },
     };
-    diag_log.push_str(&format!("Drive: {model}\nTotal sectors: {total_sectors}\n"));
+    diag_log.push_str(&format!("Drive: {model}{media_tag}\nTotal sectors: {total_sectors}\n"));
 
+    drv.set_streaming_cav(0, total_sectors as u32);
     drv.set_cd_speed(0xFFFF);
 
     set_stage(progress, 0.04, "Поиск записанной области на диске...");
@@ -275,9 +286,11 @@ pub fn run_auto_calibration(
         Ok((t_true, t_wall))
     };
 
-    let speed_candidates: [(u16, &str); 4] = [
+    let speed_candidates: [(u16, &str); 6] = [
         (0xFFFF, "MAX"),
+        (16620, "12x"),
         (11080, "8x"),
+        (8310, "6x"),
         (5540, "4x"),
         (3324, "2.4x"),
     ];
@@ -299,6 +312,7 @@ pub fn run_auto_calibration(
             0.06 + 0.08 * (si as f32 / speed_candidates.len() as f32),
             format!("Автоподбор идеальной CAV-скорости ({}/{}: {lbl})...", si + 1, speed_candidates.len()),
         );
+        drv.set_streaming_cav(if spd == 0xFFFF { 0 } else { spd as u32 }, total_sectors as u32);
         drv.set_cd_speed(spd);
         let mut ps = Vec::with_capacity(3);
         for &lba in &scan_lbas {
@@ -323,6 +337,7 @@ pub fn run_auto_calibration(
             }
         }
     }
+    drv.set_streaming_cav(if best_speed == 0xFFFF { 0 } else { best_speed as u32 }, total_sectors as u32);
     drv.set_cd_speed(best_speed);
     diag_log.push_str(&format!(
         "Selected speed: {best_speed_lbl} ({best_speed} KB/s), flatness={:.4}%\n",
@@ -543,8 +558,9 @@ pub fn run_auto_calibration(
                 let (ri, ro, c1, c2, c3, _, _) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, live_order);
                 live_params = [ri, ro, c1, c2, c3];
             }
-            let next_dn = (((dn as f64) * 1.6) as usize / 16) * 16;
-            dn = next_dn.max(dn + 1024);
+            let next_order = if dn < 100_000 { 0 } else if dn < 350_000 { 1 } else if dn < 800_000 { 2 } else { 3 };
+            let next_b = predict_next_safe_lba(&obs, total_sectors, &live_params, next_order, n_start, b, n_end);
+            dn = next_b.saturating_sub(n_start).max(dn + 1024);
             step_k += 1;
         }
 
@@ -579,8 +595,19 @@ pub fn run_auto_calibration(
                 0.85 + 0.07 * (i as f32 / 12.0),
                 format!("Этап 3/3 • Внешние перекрёстные RTK-якоря ({i}/12, LBA {a})..."),
             );
-            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, a, n_end, cur_t, 20, fua_honored) {
+            if let Some((phi_ab, sig_ab, tf)) = measure_phase_burst(&mut drv, a, n_end, cur_t, 20, fua_honored) {
                 cur_t = tf;
+                let (phi, sigma) = if i % 2 == 0 {
+                    if let Some((phi_ba, sig_ba, tf2)) = measure_phase_burst(&mut drv, n_end, a, cur_t, 16, fua_honored) {
+                        cur_t = tf2;
+                        let (phi_sym, sig_comb, _) = combine_bidirectional_phase(phi_ab, sig_ab, phi_ba, sig_ba);
+                        (phi_sym, sig_comb)
+                    } else {
+                        (phi_ab, sig_ab)
+                    }
+                } else {
+                    (phi_ab, sig_ab)
+                };
                 obs.push(PhaseObs {
                     na: a + ecc_offset,
                     nb: n_end + ecc_offset,
@@ -600,9 +627,9 @@ pub fn run_auto_calibration(
         };
         let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, poly_order);
         let tag = if fua_honored {
-            format!("CAV v3.0 RTK ({best_speed_lbl})")
+            format!("CAV v6.0 Magnum RTK ({best_speed_lbl})")
         } else {
-            format!("CAV v3.0 RTK • Cache-Bypass ({best_speed_lbl})")
+            format!("CAV v6.0 Magnum RTK • Cache-Bypass ({best_speed_lbl})")
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     } else {
@@ -718,12 +745,15 @@ pub fn run_auto_calibration(
         };
         let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm(&obs, total_sectors, u, v, poly_order);
         let tag = if !cav_spans.is_empty() {
-            format!("P-CAV/Z-CLV v3.0 Hybrid ({best_speed_lbl})")
+            format!("P-CAV/Z-CLV v6.0 Magnum Hybrid ({best_speed_lbl})")
         } else {
-            format!("CLV v3.0 Multi-Scale ({best_speed_lbl})")
+            format!("CLV v6.0 Magnum Multi-Scale ({best_speed_lbl})")
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     };
+
+    let (phase_corr_knots, final_rms_deg, loocv_rms_deg) = extract_validated_phase_spline(&obs, total_sectors, &[r_in, r_out, p1, p2, p3]);
+    let rms_deg = final_rms_deg;
 
     let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
     s.inner_radius_mm = r_in;
@@ -733,13 +763,14 @@ pub fn run_auto_calibration(
     s.pitch_linear = p1;
     s.pitch_quadratic = p2;
     s.pitch_cubic = p3;
+    s.phase_corr_knots = phase_corr_knots.clone();
     let geo = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
     let pitch_um = geo.avg_pitch_um();
     let avg_rpm = if cp_med > 0.0 { 60.0 / cp_med } else { 0.0 };
 
     diag_log.push_str(&format!(
-        "Mode: {speed_mode}\nResult: r_in={r_in:.6} mm, r_out={r_out:.6} mm, pitch={pitch_um:.6} um\np1={p1:.8}, p2={p2:.8}, p3={p3:.8}\nInliers: {inliers}/{}\nResidual RMS: {rms_deg:.4} deg\n",
-        obs.len()
+        "Mode: {speed_mode}\nResult: r_in={r_in:.6} mm, r_out={r_out:.6} mm, pitch={pitch_um:.6} um\np1={p1:.8}, p2={p2:.8}, p3={p3:.8}\nInliers: {inliers}/{}\nResidual RMS: {rms_deg:.4} deg (LOOCV: {loocv_rms_deg:.4} deg, spline knots: {})\n",
+        obs.len(), phase_corr_knots.len()
     ));
     let report_path = calibration_config_path().with_file_name("laserdiscart_calibration_report.txt");
     let _ = std::fs::write(&report_path, &diag_log);
@@ -750,9 +781,9 @@ pub fn run_auto_calibration(
         ));
     }
 
-    set_stage(progress, 1.0, "Калибровка v3.0 успешно завершена!");
+    set_stage(progress, 1.0, "Калибровка v6.0 Magnum успешно завершена!");
     Ok(CalibrationResult {
-        drive_model: format!("{model} [{speed_mode}]"),
+        drive_model: format!("{model}{media_tag} [{speed_mode}]"),
         rpm: avg_rpm,
         steps_used: inliers,
         total_sectors,
@@ -763,6 +794,6 @@ pub fn run_auto_calibration(
         pitch_quadratic: p2,
         pitch_cubic: p3,
         residual_rms_deg: rms_deg,
-        phase_corr_knots: Vec::new(),
+        phase_corr_knots,
     })
 }
