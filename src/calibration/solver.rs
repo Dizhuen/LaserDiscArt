@@ -1105,13 +1105,14 @@ pub fn fit_local_station_sectors_per_rev(
         return None;
     }
 
-    let (mut sxx, mut sxy) = (0.0_f64, 0.0_f64);
+    let (mut sxx, mut sxy, mut sxxx) = (0.0_f64, 0.0_f64, 0.0_f64);
     for &(x, y, w) in &unwrapped {
         let res = (y - omega * x).abs().to_degrees();
         let w_rob = if res > 25.0 { 0.0 } else if res <= 3.0 { 1.0 } else { 3.0 / res };
         let wf = w * w_rob;
         sxx += wf * x * x;
         sxy += wf * x * y;
+        sxxx += wf * x * x * x;
     }
     if sxx < 1e-6 {
         return None;
@@ -1123,8 +1124,9 @@ pub fn fit_local_station_sectors_per_rev(
     if !(20.0..=90.0).contains(&spr) {
         return None;
     }
+    let dn_mid = (0.5 * sxxx / sxx).round().max(0.0) as usize;
     Some(LocalStationFreq {
-        lba: z_lba,
+        lba: z_lba.saturating_add(dn_mid),
         sectors_per_rev: spr,
         sigma_spr: sig_spr.max(1e-4),
     })
