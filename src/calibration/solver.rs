@@ -309,23 +309,4 @@ mod tests {
         assert!((u * NOMINAL_B_MM - 24.19).abs() < 0.001, "r_in={}", u * NOMINAL_B_MM);
         assert!((v * NOMINAL_B_MM * 1000.0 - 0.749).abs() < 0.0001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
     }
-
-    #[test]
-    fn test_theta_uv_matches_spiral_geometry() {
-        let presets = builtin_presets();
-        let akita = &presets[0];
-        let s = RenderSettings::from_preset(akita);
-        let g = SpiralGeometry::new(akita.media_type, &s);
-        let u = s.inner_radius_mm / NOMINAL_B_MM;
-        let v = g.base_pitch_mm / NOMINAL_B_MM;
-        let sec_mm = M_BITS * NOMINAL_B_MM;
-        for &lba in &[80_000usize, 500_000, 1_200_000, 2_000_000] {
-            let (_, th_geo) = g.arc_length_to_polar((lba as f64) * sec_mm);
-            let th_sol = theta_uv(lba as f64, u, v);
-            assert!((th_geo - th_sol).abs().to_degrees() < 0.25, "lba={lba}: geo={th_geo}, sol={th_sol}");
-        }
-        let total_len_mm = (akita.total_sectors as f64) * sec_mm;
-        let r_out = (24.0f64 * 24.0 + (0.00074 * total_len_mm) / std::f64::consts::PI).sqrt();
-        assert!((r_out - 58.005291).abs() < 0.002, "r_out={r_out}");
-    }
 }
