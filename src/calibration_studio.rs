@@ -1,6 +1,7 @@
 use crate::calibration::visual::{
-    apply_pitch_sweep_selection, auto_trace_vernier_from_photo, fit_ellipse_points,
-    solve_visual_phase_correction, EllipseFit, PhotoTraceResult, DISC_PHYSICAL_OUTER_RADIUS_MM,
+    apply_pitch_sweep_selection, auto_trace_vernier_from_photo, fit_disc_homography,
+    solve_visual_phase_correction, solve_visual_phase_correction_weighted, EllipseFit,
+    PhotoTraceResult, DISC_PHYSICAL_OUTER_RADIUS_MM,
 };
 use crate::calibration::{load_calibration_from_path, save_calibration_file, save_calibration_to_path};
 use crate::geometry::{eval_phase_spline_deg, SpiralGeometry};
@@ -23,6 +24,7 @@ pub enum StudioTab {
 enum PhotoClickMode {
     None,
     FitRim5Points,
+    PickSpindleCenter,
     ManualSpokePoints,
 }
 
@@ -58,6 +60,8 @@ pub struct CalibrationStudioState {
     pub photo_rot_deg: f64,
     click_mode: PhotoClickMode,
     rim_clicks_norm: Vec<(f64, f64)>,
+    saved_rim_pts_norm: Vec<(f64, f64)>,
+    center_click_norm: Option<(f64, f64)>,
     manual_spoke_clicks_norm: Vec<(f64, f64)>,
     pub last_photo_trace: Option<PhotoTraceResult>,
     pub studio_status: String,
@@ -86,23 +90,33 @@ impl Default for CalibrationStudioState {
             photo_rot_deg: 0.0,
             click_mode: PhotoClickMode::None,
             rim_clicks_norm: Vec::new(),
+            saved_rim_pts_norm: Vec::new(),
+            center_click_norm: None,
             manual_spoke_clicks_norm: Vec::new(),
             last_photo_trace: None,
-            studio_status: "v7.0: Прожгите мишень Vernier (2B), сфотографируйте под углом 20-30° и отметьте 5 точек по краю диска.".to_string(),
+            studio_status: "v8.0: Прожгите мишень Vernier (2B), сфотографируйте под углом 20-30° и отметьте 5 точек по краю диска.".to_string(),
         }
     }
 }
 
 impl CalibrationStudioState {
     fn current_ellipse(&self, w: f64, h: f64) -> EllipseFit {
-        let min_dim = w.min(h).max(1.0);
-        EllipseFit {
-            cx: self.photo_cx_norm * w,
-            cy: self.photo_cy_norm * h,
-            a: (self.photo_a_norm * min_dim).max(10.0),
-            b: (self.photo_b_norm * min_dim).max(10.0),
-            rot_rad: self.photo_rot_deg.to_radians(),
+        if self.saved_rim_pts_norm.len() >= 5 {
+            if let Some((cx_n, cy_n)) = self.center_click_norm {
+                let rim_px: Vec<(f64, f64)> = self.saved_rim_pts_norm.iter().map(|&(x, y)| (x * w, y * h)).collect();
+                if let Some(hom) = fit_disc_homography(&rim_px, Some((cx_n * w, cy_n * h))) {
+                    return hom;
+                }
+            }
         }
+        let min_dim = w.min(h).max(1.0);
+        EllipseFit::from_affine(
+            self.photo_cx_norm * w,
+            self.photo_cy_norm * h,
+            (self.photo_a_norm * min_dim).max(10.0),
+            (self.photo_b_norm * min_dim).max(10.0),
+            self.photo_rot_deg.to_radians(),
+        )
     }
 
     fn draw_ellipse_ring(
@@ -186,7 +200,7 @@ impl CalibrationStudioState {
         let mut out_status: Option<String> = None;
         let mut open_flag = self.open;
 
-        egui::Window::new("Студия калибровки v7.0 (Vernier m=2/8 + Эллипс + LBA-солвер)")
+        egui::Window::new("Студия калибровки v8.0 (Vernier m=2/8 + Эллипс + LBA-солвер)")
             .open(&mut open_flag)
             .default_size(egui::vec2(780.0, 640.0))
             .resizable(true)
@@ -194,7 +208,7 @@ impl CalibrationStudioState {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, StudioTab::Targets, "Этап 2: Мишени и Веер");
                     ui.selectable_value(&mut self.tab, StudioTab::VisualMatch, "Этап 3A: По виду диска");
-                    ui.selectable_value(&mut self.tab, StudioTab::PhotoVision, "Этап 3B: По фото (Vernier v7.0)");
+                    ui.selectable_value(&mut self.tab, StudioTab::PhotoVision, "Этап 3B: По фото (Vernier v8.0)");
                     ui.selectable_value(&mut self.tab, StudioTab::SplineAndProfiles, "Этапы 4–5: Сплайн и .cfg");
                 });
                 ui.separator();
@@ -202,7 +216,7 @@ impl CalibrationStudioState {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     StudioTab::Targets => {
                         ui.strong("Этап 2: Выбор калибровочной мишени для прожига");
-                        ui.label(egui::RichText::new("Рекомендуемый путь v7.0: прожгите мишень «Vernier v7.0 (2B)» с DSV Off, сделайте 1 фото на телефон под углом 20-30° (без блика камеры) и откройте вкладку «По фото (Vernier v7.0)».").small().weak());
+                        ui.label(egui::RichText::new("Рекомендуемый путь v8.0: прожгите мишень «Vernier v8.0 (2B)» с DSV Off, сделайте 1 фото на телефон под углом 20-30° (без блика камеры) и откройте вкладку «По фото (Vernier v8.0)».").small().weak());
                         ui.add_space(6.0);
                         for mode in [
                             CalibrationPatternMode::CoarsePitchSweep,
@@ -220,7 +234,7 @@ impl CalibrationStudioState {
                                 settings.calibration_mode = true;
                                 settings.dvd_dsv_mode = DvdDsvMode::Off;
                                 changed = true;
-                                self.studio_status = "Включена калибровочная мишень v7.0 (DSV Off). Экспортируйте ISO и запишите в ImgBurn.".to_string();
+                                self.studio_status = "Включена калибровочная мишень v8.0 (DSV Off). Экспортируйте ISO и запишите в ImgBurn.".to_string();
                                 out_status = Some(self.studio_status.clone());
                             }
                             if ui.checkbox(&mut settings.calibration_mode, "Режим мишени активен").changed() {
@@ -229,7 +243,7 @@ impl CalibrationStudioState {
                         });
                         ui.add_space(10.0);
                         egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.strong("Этап 2A: Применить результат «Веера поиска шага v7.0» (8 колец)");
+                            ui.strong("Этап 2A: Применить результат «Веера поиска шага v8.0» (8 колец)");
                             ui.label(egui::RichText::new("На диске с Веером найдите кольцо (1 = центр .. 8 = край) с самыми прямыми полосами и выберите его номер:").small().weak());
                             ui.horizontal(|ui| {
                                 ui.label("Диапазон разброса Веера (±%):");
@@ -245,7 +259,7 @@ impl CalibrationStudioState {
                                 self.push_undo(settings, "До Веера шага (2A)");
                                 let upd = apply_pitch_sweep_selection(media, settings, self.sweep_selected_ring, settings.pitch_sweep_span_pct);
                                 settings.outer_radius_mm = upd.outer_radius_mm;
-                                Self::save_current_to_disk(media, settings, "Stage 2A Pitch-Sweep v7.0", 0.0);
+                                Self::save_current_to_disk(media, settings, "Stage 2A Pitch-Sweep v8.0", 0.0);
                                 self.studio_status = upd.summary.clone();
                                 out_status = Some(upd.summary);
                                 changed = true;
@@ -328,7 +342,7 @@ impl CalibrationStudioState {
                                             settings.pitch_quadratic = upd.pitch_quadratic;
                                             settings.pitch_cubic = upd.pitch_cubic;
                                             settings.phase_corr_knots = upd.phase_corr_knots;
-                                            Self::save_current_to_disk(media, settings, "Stage 3A Visual Lock v7.0", upd.final_residual_rms_deg);
+                                            Self::save_current_to_disk(media, settings, "Stage 3A Visual Lock v8.0", upd.final_residual_rms_deg);
                                             self.studio_status = upd.summary.clone();
                                             out_status = Some(upd.summary);
                                             changed = true;
@@ -342,7 +356,7 @@ impl CalibrationStudioState {
 
                     StudioTab::PhotoVision => {
                         ui.strong("Этап 3B: Калибровка 1:1 по фото диска (Эллипс 60 мм + Vernier m=2/8 + Антиблик)");
-                        ui.label(egui::RichText::new("1) Загрузите фото мишени Vernier (можно под углом 20-30°). 2) Кликните 5 точек по внешнему краю диска 120 мм — программа выровняет эллипс. 3) Нажмите «Авто-поиск Vernier» и «Применить».").small().weak());
+                        ui.label(egui::RichText::new("1) Загрузите фото мишени Vernier (можно под углом 20-30°). 2) Кликните 5 точек по внешнему краю диска 120 мм и 1 точку в центр шпинделя (3D-проекция). 3) Нажмите «Авто-поиск Vernier» и «Применить».").small().weak());
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("1. Загрузить фото диска...").clicked() {
@@ -362,6 +376,8 @@ impl CalibrationStudioState {
                                         self.photo_texture = Some(ctx.load_texture("cal_photo", ci, egui::TextureOptions::LINEAR));
                                         self.photo = Some(Arc::new(SourcePhoto { width: w as usize, height: h as usize, rgba: raw }));
                                         self.rim_clicks_norm.clear();
+                                        self.saved_rim_pts_norm.clear();
+                                        self.center_click_norm = None;
                                         self.manual_spoke_clicks_norm.clear();
                                         self.last_photo_trace = None;
                                         self.click_mode = PhotoClickMode::FitRim5Points;
@@ -369,9 +385,13 @@ impl CalibrationStudioState {
                                     }
                                 }
                             }
-                            if ui.selectable_label(self.click_mode == PhotoClickMode::FitRim5Points, format!("2. Кликнуть 5 точек по краю ({}/5)", self.rim_clicks_norm.len())).clicked() {
+                            if ui.selectable_label(self.click_mode == PhotoClickMode::FitRim5Points, format!("2. 5 точек по краю 120мм ({}/5)", self.rim_clicks_norm.len())).clicked() {
                                 self.click_mode = if self.click_mode == PhotoClickMode::FitRim5Points { PhotoClickMode::None } else { PhotoClickMode::FitRim5Points };
                                 self.rim_clicks_norm.clear();
+                            }
+                            let center_lbl = if self.center_click_norm.is_some() { "2B. Центр шпинделя (3D ✓)" } else { "2B. Кликнуть центр шпинделя (3D)" };
+                            if ui.selectable_label(self.click_mode == PhotoClickMode::PickSpindleCenter, center_lbl).clicked() {
+                                self.click_mode = if self.click_mode == PhotoClickMode::PickSpindleCenter { PhotoClickMode::None } else { PhotoClickMode::PickSpindleCenter };
                             }
                             if ui.selectable_label(self.click_mode == PhotoClickMode::ManualSpokePoints, "Ручные клики вдоль луча").clicked() {
                                 self.click_mode = if self.click_mode == PhotoClickMode::ManualSpokePoints { PhotoClickMode::None } else { PhotoClickMode::ManualSpokePoints };
@@ -399,19 +419,28 @@ impl CalibrationStudioState {
                                             PhotoClickMode::FitRim5Points => {
                                                 self.rim_clicks_norm.push((nx, ny));
                                                 if self.rim_clicks_norm.len() >= 5 {
-                                                    let pts_px: Vec<(f64, f64)> = self.rim_clicks_norm.iter().map(|&(x, y)| (x * pw, y * ph)).collect();
-                                                    if let Some(el) = fit_ellipse_points(&pts_px) {
+                                                    self.saved_rim_pts_norm = self.rim_clicks_norm.clone();
+                                                    let pts_px: Vec<(f64, f64)> = self.saved_rim_pts_norm.iter().map(|&(x, y)| (x * pw, y * ph)).collect();
+                                                    let c_px = self.center_click_norm.map(|(x, y)| (x * pw, y * ph));
+                                                    if let Some(el) = fit_disc_homography(&pts_px, c_px) {
                                                         let min_dim = pw.min(ph).max(1.0);
                                                         self.photo_cx_norm = (el.cx / pw).clamp(0.05, 0.95);
                                                         self.photo_cy_norm = (el.cy / ph).clamp(0.05, 0.95);
                                                         self.photo_a_norm = (el.a / min_dim).clamp(0.10, 0.80);
                                                         self.photo_b_norm = (el.b / min_dim).clamp(0.10, 0.80);
                                                         self.photo_rot_deg = el.rot_rad.to_degrees();
-                                                        self.studio_status = format!("Эллипс диска определён (a/b={:.3}, наклон {:.1}°)! Нажмите «Авто-поиск Vernier».", el.a / el.b, self.photo_rot_deg);
+                                                        self.studio_status = "Край 120 мм задан! Теперь кликните 1 раз в центр отверстия шпинделя (для точной 3D-проекции) или сразу запустите Авто-поиск.".to_string();
                                                     }
                                                     self.rim_clicks_norm.clear();
-                                                    self.click_mode = PhotoClickMode::None;
+                                                    self.click_mode = PhotoClickMode::PickSpindleCenter;
                                                 }
+                                            }
+                                            PhotoClickMode::PickSpindleCenter => {
+                                                self.center_click_norm = Some((nx, ny));
+                                                self.photo_cx_norm = nx.clamp(0.05, 0.95);
+                                                self.photo_cy_norm = ny.clamp(0.05, 0.95);
+                                                self.click_mode = PhotoClickMode::None;
+                                                self.studio_status = "3D-проекция (гомография полюс-поляра) активна! Проверьте совпадение жёлтого кольца шпинделя и нажмите «Авто-поиск Vernier v8.0».".to_string();
                                             }
                                             PhotoClickMode::ManualSpokePoints => self.manual_spoke_clicks_norm.push((nx, ny)),
                                             PhotoClickMode::None => {}
@@ -420,10 +449,11 @@ impl CalibrationStudioState {
                                 }
 
                                 let el = self.current_ellipse(pw, ph);
-                                // Cyan: 60.0 mm physical rim; Green: outer data edge; Blue: inner data edge
+                                // Cyan: 60.0 mm physical rim; Green: outer data edge; Blue: inner data edge; Yellow: 7.5 mm spindle hole
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, DISC_PHYSICAL_OUTER_RADIUS_MM, egui::Stroke::new(1.8, egui::Color32::from_rgb(75, 200, 255)));
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, settings.outer_radius_mm, egui::Stroke::new(1.2, egui::Color32::from_rgb(90, 235, 140)));
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, settings.inner_radius_mm, egui::Stroke::new(1.2, egui::Color32::from_rgb(120, 165, 255)));
+                                Self::draw_ellipse_ring(&p, rect, pw, ph, &el, 7.5, egui::Stroke::new(1.2, egui::Color32::from_rgb(255, 210, 90)));
 
                                 for &(nx, ny) in &self.rim_clicks_norm {
                                     p.circle_filled(egui::pos2(rect.left() + nx as f32 * rect.width(), rect.top() + ny as f32 * rect.height()), 4.5, egui::Color32::YELLOW);
@@ -432,7 +462,7 @@ impl CalibrationStudioState {
                                     p.circle_filled(egui::pos2(rect.left() + nx as f32 * rect.width(), rect.top() + ny as f32 * rect.height()), 4.5, egui::Color32::from_rgb(255, 120, 80));
                                 }
                                 if let Some(ref trace) = self.last_photo_trace {
-                                    let base_ang = trace.rings.first().map(|r| r.angle_deg).unwrap_or(0.0);
+                                    let base_ang = trace.base_angle_at_u0_deg;
                                     let span_mm = (settings.outer_radius_mm - settings.inner_radius_mm).max(1.0);
                                     let mut pts = Vec::new();
                                     for &(u, drift) in &trace.drift_knots {
@@ -446,13 +476,15 @@ impl CalibrationStudioState {
                                     p.add(egui::Shape::line(pts, egui::Stroke::new(2.2, egui::Color32::from_rgb(80, 255, 160))));
                                 }
                                 cols[1].vertical(|ui| {
-                                    ui.add(egui::Slider::new(&mut self.photo_cx_norm, 0.05..=0.95).text("Центр X"));
-                                    ui.add(egui::Slider::new(&mut self.photo_cy_norm, 0.05..=0.95).text("Центр Y"));
-                                    ui.add(egui::Slider::new(&mut self.photo_a_norm, 0.10..=0.80).text("Большая полуось a"));
-                                    ui.add(egui::Slider::new(&mut self.photo_b_norm, 0.10..=0.80).text("Малая полуось b"));
-                                    ui.add(egui::Slider::new(&mut self.photo_rot_deg, -90.0..=90.0).text("Поворот эллипса (°)"));
+                                    let mut sl_chg = false;
+                                    sl_chg |= ui.add(egui::Slider::new(&mut self.photo_cx_norm, 0.05..=0.95).text("Центр X")).changed();
+                                    sl_chg |= ui.add(egui::Slider::new(&mut self.photo_cy_norm, 0.05..=0.95).text("Центр Y")).changed();
+                                    sl_chg |= ui.add(egui::Slider::new(&mut self.photo_a_norm, 0.10..=0.80).text("Большая полуось a")).changed();
+                                    sl_chg |= ui.add(egui::Slider::new(&mut self.photo_b_norm, 0.10..=0.80).text("Малая полуось b")).changed();
+                                    sl_chg |= ui.add(egui::Slider::new(&mut self.photo_rot_deg, -90.0..=90.0).text("Поворот эллипса (°)")).changed();
+                                    if sl_chg { self.center_click_norm = None; }
                                     ui.add_space(6.0);
-                                    if ui.button(egui::RichText::new("3. Авто-поиск Vernier v7.0 (m=2 + m=8, антиблик)").strong()).clicked() {
+                                    if ui.button(egui::RichText::new("3. Авто-поиск Vernier v8.0 (m=2 + m=8, антиблик)").strong()).clicked() {
                                         match auto_trace_vernier_from_photo(&photo, &el, settings.inner_radius_mm, settings.outer_radius_mm) {
                                             Ok(tr) => { self.studio_status = tr.summary.clone(); self.last_photo_trace = Some(tr); }
                                             Err(e) => self.studio_status = e,
@@ -475,7 +507,7 @@ impl CalibrationStudioState {
                                                 while d < -180.0 { d += 360.0; }
                                                 unwrapped.push((pts_u_ang[i].0, unwrapped[i - 1].1 + d));
                                             }
-                                            self.push_undo(settings, "До ручных кликов по фото (v7.0)");
+                                            self.push_undo(settings, "До ручных кликов по фото (v8.0)");
                                             match solve_visual_phase_correction(media, settings, &unwrapped, self.absorb_into_poly) {
                                                 Ok(upd) => {
                                                     settings.inner_radius_mm = upd.inner_radius_mm;
@@ -484,7 +516,7 @@ impl CalibrationStudioState {
                                                     settings.pitch_quadratic = upd.pitch_quadratic;
                                                     settings.pitch_cubic = upd.pitch_cubic;
                                                     settings.phase_corr_knots = upd.phase_corr_knots;
-                                                    Self::save_current_to_disk(media, settings, "Stage 3B Manual Photo v7.0", upd.final_residual_rms_deg);
+                                                    Self::save_current_to_disk(media, settings, "Stage 3B Manual Photo v8.0", upd.final_residual_rms_deg);
                                                     self.studio_status = upd.summary.clone();
                                                     out_status = Some(upd.summary);
                                                     changed = true;
@@ -495,9 +527,9 @@ impl CalibrationStudioState {
                                     }
                                     if let Some(tr) = self.last_photo_trace.clone() {
                                         ui.add_space(4.0);
-                                        if ui.button(egui::RichText::new("4. Применить авто-калибровку Vernier v7.0").strong()).clicked() {
-                                            self.push_undo(settings, "До авто-калибровки по фото (v7.0)");
-                                            match solve_visual_phase_correction(media, settings, &tr.drift_knots, self.absorb_into_poly) {
+                                        if ui.button(egui::RichText::new("4. Применить авто-калибровку Vernier v8.0").strong()).clicked() {
+                                            self.push_undo(settings, "До авто-калибровки по фото (v8.0)");
+                                            match solve_visual_phase_correction_weighted(media, settings, &tr.weighted_drift_obs, self.absorb_into_poly) {
                                                 Ok(upd) => {
                                                     settings.inner_radius_mm = upd.inner_radius_mm;
                                                     settings.outer_radius_mm = upd.outer_radius_mm;
@@ -505,7 +537,7 @@ impl CalibrationStudioState {
                                                     settings.pitch_quadratic = upd.pitch_quadratic;
                                                     settings.pitch_cubic = upd.pitch_cubic;
                                                     settings.phase_corr_knots = upd.phase_corr_knots;
-                                                    Self::save_current_to_disk(media, settings, "Stage 3B Vernier v7.0", upd.final_residual_rms_deg);
+                                                    Self::save_current_to_disk(media, settings, "Stage 3B Vernier v8.0", upd.final_residual_rms_deg);
                                                     self.studio_status = upd.summary.clone();
                                                     out_status = Some(upd.summary);
                                                     changed = true;
@@ -573,7 +605,7 @@ impl CalibrationStudioState {
                                 {
                                     let geo = SpiralGeometry::new(media, settings);
                                     let res = CalibrationResult {
-                                        drive_model: "LaserDiscArt v7.0 Studio".to_string(),
+                                        drive_model: "LaserDiscArt v8.0 Studio".to_string(),
                                         rpm: 0.0,
                                         steps_used: settings.phase_corr_knots.len().max(4),
                                         total_sectors: settings.total_sectors,

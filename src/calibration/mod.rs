@@ -117,7 +117,7 @@ pub fn run_auto_calibration(
     use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
     use scsi::platform::{HighPriorityGuard, OpticalDrive};
     use solver::{
-        disambiguate_period_harmonic, eliminate_dual_rpm_latency, extract_burst_phase,
+        disambiguate_period_harmonic, eliminate_dual_rpm_latency, estimate_and_remove_latency_slope, extract_burst_phase,
         extract_validated_phase_spline, fit_local_station_sectors_per_rev, percentile,
         predict_next_safe_lba, solve_full_poly_lm, solve_full_poly_lm_warm,
         solve_local_frequency_profile, solve_stage1_coherence, unwrap_and_fit_uv,
@@ -643,7 +643,7 @@ pub fn run_auto_calibration(
             if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, a, b, cur_t, 20, fua_honored) {
                 cur_t = tf;
                 obs.push(PhaseObs { na: a + ecc_offset, nb: b + ecc_offset, phi, sigma });
-                if i % 4 == 0 {
+                if i % 3 == 0 {
                     speed1_anchors.push((a, b, phi, sigma, tf));
                 }
             }
@@ -655,7 +655,8 @@ pub fn run_auto_calibration(
             set_stage(progress, 0.86, format!("Этап 3/3 • Dual-RPM компенсация задержки ({lbl2})..."));
             drv.set_streaming_cav(if spd2 == 0xFFFF { 0 } else { spd2 as u32 }, total_sectors as u32);
             drv.set_cd_speed(spd2);
-            let mut dual_count = 0usize;
+            let mut dual_obs: Vec<PhaseObs> = Vec::new();
+            let mut dual_anchors: Vec<(usize, usize, f64, f64)> = Vec::new();
             for &(a, b, phi1, sig1, t1) in &speed1_anchors {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Калибровка отменена.".to_string());
@@ -667,17 +668,26 @@ pub fn run_auto_calibration(
                             "Dual-RPM LBA {a}->{b}: dL={dl_ms:+.3} ms, sig_geom={:.2} deg\n",
                             sig_g.to_degrees()
                         ));
-                        obs.push(PhaseObs {
+                        dual_anchors.push((a + ecc_offset, b + ecc_offset, dl_ms, sig_g));
+                        dual_obs.push(PhaseObs {
                             na: a + ecc_offset,
                             nb: b + ecc_offset,
                             phi: phi_g,
                             sigma: sig_g,
                         });
-                        dual_count += 1;
                     }
                 }
             }
-            dual_rpm_used = dual_count >= 2;
+            if dual_anchors.len() >= 2 {
+                if let Some(slope_ms_mm) = estimate_and_remove_latency_slope(&mut obs, &dual_anchors, cur_t) {
+                    diag_log.push_str(&format!(
+                        "Dual-RPM latency slope removed from all {} obs: {slope_ms_mm:+.4} ms/mm\n",
+                        obs.len()
+                    ));
+                }
+                obs.extend(dual_obs);
+                dual_rpm_used = true;
+            }
             drv.set_streaming_cav(if best_speed == 0xFFFF { 0 } else { best_speed as u32 }, total_sectors as u32);
             drv.set_cd_speed(best_speed);
         }

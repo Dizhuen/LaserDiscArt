@@ -268,29 +268,29 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
                         ang += 360.0;
                     }
 
-                    let val: u8 = if u < 0.025 {
-                        if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 }
-                    } else if u > 0.965 {
-                        let sector = ((ang / 45.0) as usize).min(7);
-                        let level16 = (sector * 16) / 7;
-                        if level16 > BAYER4[y & 3][x & 3] as usize { 1 } else { 0 }
-                    } else {
-                        let u_band = ((u - 0.025) / 0.940).clamp(0.0, 0.999999);
-                        let band = (u_band * 20.0).floor() as usize;
-                        let mut v = if (band & 1) == 0 {
-                            if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 }
-                        } else {
-                            if (((ang / 22.5) as usize) & 1) == 0 { 1 } else { 0 }
-                        };
-                        if band == 0 && (0.032..=0.068).contains(&u) {
-                            let on_shaft = (0.044..=0.056).contains(&u) && (6.0..=18.0).contains(&ang);
-                            let on_head = (18.0..=27.0).contains(&ang)
-                                && (u - 0.050).abs() <= 0.017 * (1.0 - (ang - 18.0) / 9.0);
+                    let val: u8 = if u < 0.032 {
+                        let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 };
+                        if (0.004..=0.028).contains(&u) {
+                            let on_shaft = (0.012..=0.020).contains(&u) && (6.0..=18.0).contains(&ang);
+                            let on_head = (18.0..=28.0).contains(&ang)
+                                && (u - 0.016).abs() <= 0.012 * (1.0 - (ang - 18.0) / 10.0);
                             if on_shaft || on_head {
                                 v ^= 1;
                             }
                         }
                         v
+                    } else if u > 0.962 {
+                        let sector = ((ang / 45.0) as usize).min(7);
+                        let level16 = (sector * 16) / 7;
+                        if level16 > BAYER4[y & 3][x & 3] as usize { 1 } else { 0 }
+                    } else {
+                        let u_band = ((u - 0.032) / 0.930).clamp(0.0, 0.999999);
+                        let band = (u_band * 20.0).floor() as usize;
+                        if (band & 1) == 0 {
+                            if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 }
+                        } else {
+                            if (((ang / 22.5) as usize) & 1) == 0 { 1 } else { 0 }
+                        }
                     };
 
                     if val != 0 {
