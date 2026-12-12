@@ -131,6 +131,14 @@ pub struct PhotoTraceResult {
     pub summary: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ChirpEyeResult {
+    pub u_star: f64,
+    pub eps_pct: f64,
+    pub snr: f64,
+    pub summary: String,
+}
+
 pub fn fit_circle_3_points(p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> Option<(f64, f64, f64)> {
     let (x1, y1) = p1;
     let (x2, y2) = p2;
@@ -332,31 +340,46 @@ pub fn fit_disc_homography(pts: &[(f64, f64)], center_pt: Option<(f64, f64)>) ->
     Some(affine_fit)
 }
 
-pub fn apply_pitch_sweep_selection(
+pub fn apply_chirp_u_selection(
     media_type: DiscMediaType,
     current: &RenderSettings,
-    best_ring_1_to_8: f64,
+    u_star: f64,
     sweep_span_pct: f64,
 ) -> VisualCalibrationUpdate {
-    let frac = ((best_ring_1_to_8.clamp(1.0, 8.0) - 4.5) / 3.5) * (sweep_span_pct.clamp(0.01, 2.0) / 100.0);
+    let u = u_star.clamp(0.0, 1.0);
+    let frac = (2.0 * u - 1.0) * (sweep_span_pct.clamp(0.02, 2.5) / 100.0);
     let r_in = current.inner_radius_mm;
     let r_out_old = current.outer_radius_mm;
     let area_term = (r_out_old * r_out_old - r_in * r_in).max(100.0);
     let r_out_new = (r_in * r_in + area_term * (1.0 + frac)).sqrt().clamp(r_in + 5.0, 59.45);
     let mut next = current.clone();
     next.outer_radius_mm = r_out_new;
+    next.pitch_linear = 0.0;
+    next.pitch_quadratic = 0.0;
+    next.pitch_cubic = 0.0;
+    next.phase_corr_knots.clear();
     let geo = SpiralGeometry::new(media_type, &next);
     let total_turns_shift = -frac * geo.estimated_turns();
     let summary = format!(
-        "Этап 2A (Веер шага v8.0): кольцо {:.2} → поправка шага {:+.4}% ({:+.1} витков), r_out: {:.5} → {:.5} мм, шаг {:.5} мкм",
-        best_ring_1_to_8, frac * 100.0, total_turns_shift, r_out_old, r_out_new, geo.avg_pitch_um()
+        "Этап 2A (Чирп-линейка v9.0): u*={:.3} → поправка шага {:+.4}% ({:+.1} витков), r_out: {:.5} → {:.5} мм, шаг {:.5} мкм (p1..p3/сплайн сброшены)",
+        u, frac * 100.0, total_turns_shift, r_out_old, r_out_new, geo.avg_pitch_um()
     );
     VisualCalibrationUpdate {
         inner_radius_mm: r_in, outer_radius_mm: r_out_new, pitch_um: geo.avg_pitch_um(),
-        pitch_linear: next.pitch_linear, pitch_quadratic: next.pitch_quadratic, pitch_cubic: next.pitch_cubic,
-        phase_corr_knots: next.phase_corr_knots, max_input_drift_deg: total_turns_shift.abs() * 360.0,
+        pitch_linear: 0.0, pitch_quadratic: 0.0, pitch_cubic: 0.0,
+        phase_corr_knots: Vec::new(), max_input_drift_deg: total_turns_shift.abs() * 360.0,
         poly_residual_rms_deg: 0.0, final_residual_rms_deg: 0.0, summary,
     }
+}
+
+pub fn apply_pitch_sweep_selection(
+    media_type: DiscMediaType,
+    current: &RenderSettings,
+    best_ring_1_to_8: f64,
+    sweep_span_pct: f64,
+) -> VisualCalibrationUpdate {
+    let u_star = (best_ring_1_to_8.clamp(1.0, 8.0) - 1.0) / 7.0;
+    apply_chirp_u_selection(media_type, current, u_star, sweep_span_pct)
 }
 
 fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
@@ -403,42 +426,56 @@ fn smooth_residual_knots(raw_pts: &[(f64, f64, f64)]) -> Vec<(f64, f64)> {
         h[lo + 1] = t;
         h
     };
-    let mut atwa = vec![vec![0.0_f64; K]; K];
-    let mut atwy = vec![0.0_f64; K];
-    let mut w_sum = 0.0_f64;
-    for &(u, y, w_in) in raw_pts {
-        let w = w_in.max(0.05);
-        w_sum += w;
-        let h = hat(u);
+    let mut obs_w: Vec<f64> = raw_pts.iter().map(|&(_, _, w)| w.max(0.05)).collect();
+    let mut sol = vec![0.0_f64; K];
+    for iter in 0..3 {
+        let mut atwa = vec![vec![0.0_f64; K]; K];
+        let mut atwy = vec![0.0_f64; K];
+        let mut w_sum = 0.0_f64;
+        for (i, &(u, y, _)) in raw_pts.iter().enumerate() {
+            let w = obs_w[i];
+            w_sum += w;
+            let h = hat(u);
+            for r in 0..K {
+                atwy[r] += w * h[r] * y;
+                for c in 0..K {
+                    atwa[r][c] += w * h[r] * h[c];
+                }
+            }
+        }
+        let lam = 0.015 * (w_sum / (K as f64)).max(0.1);
+        for k in 1..(K - 1) {
+            let mut drow = [0.0_f64; K];
+            drow[k - 1] = 1.0;
+            drow[k] = -2.0;
+            drow[k + 1] = 1.0;
+            for r in 0..K {
+                for c in 0..K {
+                    atwa[r][c] += lam * drow[r] * drow[c];
+                }
+            }
+        }
         for r in 0..K {
-            atwy[r] += w * h[r] * y;
-            for c in 0..K {
-                atwa[r][c] += w * h[r] * h[c];
+            atwa[r][r] += 1e-4;
+        }
+        sol = match solve_linear_system(atwa, atwy) {
+            Some(v) => v,
+            None => return raw_pts.iter().map(|&(u, d, _)| (u, d)).collect(),
+        };
+        if iter < 2 {
+            let delta = 12.0_f64;
+            for (i, &(u, y, w_base)) in raw_pts.iter().enumerate() {
+                let h = hat(u);
+                let pred: f64 = (0..K).map(|k| h[k] * sol[k]).sum();
+                let ar = (y - pred).abs();
+                let hw = if ar <= delta { 1.0 } else { delta / ar };
+                obs_w[i] = w_base.max(0.05) * hw;
             }
         }
     }
-    let lam = 0.006 * (w_sum / (K as f64)).max(0.1);
-    for k in 1..(K - 1) {
-        let mut drow = [0.0_f64; K];
-        drow[k - 1] = 1.0;
-        drow[k] = -2.0;
-        drow[k + 1] = 1.0;
-        for r in 0..K {
-            for c in 0..K {
-                atwa[r][c] += lam * drow[r] * drow[c];
-            }
-        }
-    }
-    for r in 0..K {
-        atwa[r][r] += 1e-4;
-    }
-    let sol = match solve_linear_system(atwa, atwy) {
-        Some(v) => v,
-        None => return raw_pts.iter().map(|&(u, d, _)| (u, d)).collect(),
-    };
-    let c0 = sol[0];
+    let c_mean = sol.iter().sum::<f64>() / (K as f64);
     (0..K)
-        .map(|k| ((k as f64) / ((K - 1) as f64), sol[k] - c0))
+        .map(|k| ((k as f64) / ((K - 1) as f64), sol[k] - c_mean))
         .collect()
 }
 
@@ -528,16 +565,16 @@ pub fn solve_visual_phase_correction_weighted(
             0.0_f64,
         ];
         let step_h = [1e-4, 1e-6, 1e-6, 1e-6, 1e-4, 1e-5];
-        let reg_w = [0.0_f64, 20.0, 80.0, 250.0, 0.005, 0.0];
+        let reg_w = [0.0_f64, 200.0, 800.0, 2500.0, 0.05, 0.0];
         let mut lambda = 1e-3_f64;
 
         let eval_res = |pv: &[f64; 6]| -> Vec<f64> {
             let mut tmp = best.clone();
             tmp.inner_radius_mm = pv[4].clamp(21.5, 26.5);
             tmp.outer_radius_mm = pv[0].clamp(tmp.inner_radius_mm + 5.0, 59.45);
-            tmp.pitch_linear = pv[1].clamp(-0.15, 0.15);
-            tmp.pitch_quadratic = pv[2].clamp(-0.15, 0.15);
-            tmp.pitch_cubic = pv[3].clamp(-0.15, 0.15);
+            tmp.pitch_linear = pv[1].clamp(-0.015, 0.015);
+            tmp.pitch_quadratic = pv[2].clamp(-0.015, 0.015);
+            tmp.pitch_cubic = pv[3].clamp(-0.015, 0.015);
             tmp.phase_corr_knots.clear();
             let g = SpiralGeometry::new(media_type, &tmp);
             let t0_g = g.arc_length_to_polar_exact(0.0).1;
@@ -616,7 +653,7 @@ pub fn solve_visual_phase_correction_weighted(
             for (a, &idx) in active_idx.iter().enumerate() { cand[idx] += dp[a]; }
             cand[4] = cand[4].clamp(21.5, 26.5);
             cand[0] = cand[0].clamp(cand[4] + 5.0, 59.45);
-            for j in 1..4 { cand[j] = cand[j].clamp(-0.15, 0.15); }
+            for j in 1..4 { cand[j] = cand[j].clamp(-0.015, 0.015); }
             let cand_res = eval_res(&cand);
             let cand_cost = eval_cost(&cand_res, &w_eff, &cand);
             if cand_cost < cost {
@@ -836,6 +873,127 @@ fn sample_ring_dft_glare_free(
     (peak_deg, conf)
 }
 
+pub fn auto_detect_chirp_eye_from_photo(
+    photo: &SourcePhoto,
+    ellipse: &EllipseFit,
+    r_in_mm: f64,
+    r_out_mm: f64,
+    sweep_span_pct: f64,
+) -> Result<ChirpEyeResult, String> {
+    if ellipse.b < 40.0 || photo.width < 64 || photo.height < 64 {
+        return Err("Слишком маленький радиус диска на фото (выровняйте 5 точек края и центр шпинделя).".to_string());
+    }
+    const NR: usize = 256;
+    const NTH: usize = 360;
+    let span_mm = (r_out_mm - r_in_mm).max(10.0);
+    let mut u_arr = vec![0.0_f64; NR];
+    let mut z_re = vec![0.0_f64; NR];
+    let mut z_im = vec![0.0_f64; NR];
+
+    let mut cos4 = [0.0_f64; NTH];
+    let mut sin4 = [0.0_f64; NTH];
+    let mut cos1 = [0.0_f64; NTH];
+    let mut sin1 = [0.0_f64; NTH];
+    for j in 0..NTH {
+        let th = (j as f64) * std::f64::consts::TAU / (NTH as f64);
+        let (s1, c1) = th.sin_cos();
+        let (s4, c4) = (4.0 * th).sin_cos();
+        cos1[j] = c1; sin1[j] = s1;
+        cos4[j] = c4; sin4[j] = s4;
+    }
+
+    for ri in 0..NR {
+        let u = 0.03 + 0.94 * (ri as f64) / ((NR - 1) as f64);
+        let r_mm = r_in_mm + u * span_mm;
+        u_arr[ri] = u;
+        let (mut sr, mut si, mut cnt) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for j in 0..NTH {
+            let (px, py) = ellipse.disc_mm_to_photo_px(r_mm * cos1[j], r_mm * sin1[j]);
+            let v = sample_photo_luma(photo, px, py);
+            if v > 3.0 && v < 251.0 {
+                sr += v * cos4[j];
+                si -= v * sin4[j];
+                cnt += 1.0;
+            }
+        }
+        if cnt >= 60.0 {
+            z_re[ri] = sr / cnt;
+            z_im[ri] = si / cnt;
+        }
+    }
+
+    let (mut su, mut suu, mut s_re, mut su_re, mut s_im, mut su_im) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let nf = NR as f64;
+    for i in 0..NR {
+        let u = u_arr[i];
+        su += u; suu += u * u;
+        s_re += z_re[i]; su_re += u * z_re[i];
+        s_im += z_im[i]; su_im += u * z_im[i];
+    }
+    let det = (nf * suu - su * su).max(1e-12);
+    let a0_re = (suu * s_re - su * su_re) / det;
+    let a1_re = (nf * su_re - su * s_re) / det;
+    let a0_im = (suu * s_im - su * su_im) / det;
+    let a1_im = (nf * su_im - su * s_im) / det;
+
+    let mut mag = vec![0.0_f64; NR];
+    for i in 0..NR {
+        let dr = z_re[i] - (a0_re + a1_re * u_arr[i]);
+        let di = z_im[i] - (a0_im + a1_im * u_arr[i]);
+        mag[i] = (dr * dr + di * di).sqrt();
+    }
+
+    let mut env = vec![0.0_f64; NR];
+    for i in 0..NR {
+        let lo = i.saturating_sub(4);
+        let hi = (i + 4).min(NR - 1);
+        let mut s = 0.0;
+        for k in lo..=hi { s += mag[k]; }
+        env[i] = s / ((hi - lo + 1) as f64);
+    }
+
+    let i_lo = (NR as f64 * 0.06) as usize;
+    let i_hi = (NR as f64 * 0.94) as usize;
+    let mut best_i = i_lo;
+    let mut best_v = -1.0_f64;
+    let mut vals = Vec::with_capacity(i_hi - i_lo);
+    for i in i_lo..i_hi {
+        vals.push(env[i]);
+        if env[i] > best_v {
+            best_v = env[i];
+            best_i = i;
+        }
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = vals[vals.len() / 2].max(1e-6);
+    let snr = best_v / med;
+
+    let mut u_star = u_arr[best_i];
+    if best_i > i_lo && best_i + 1 < i_hi {
+        let y0 = env[best_i - 1];
+        let y1 = env[best_i];
+        let y2 = env[best_i + 1];
+        let denom = y0 - 2.0 * y1 + y2;
+        if denom.abs() > 1e-12 {
+            let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            let du = u_arr[best_i + 1] - u_arr[best_i];
+            u_star = (u_star + delta * du).clamp(0.03, 0.97);
+        }
+    }
+
+    let eps_pct = (2.0 * u_star - 1.0) * sweep_span_pct.clamp(0.02, 2.5);
+    let warn = if snr < 1.6 {
+        " (слабый пик — возможно, ошибка шире диапазона ±%, попробуйте ±1.20%)"
+    } else {
+        ""
+    };
+    let summary = format!(
+        "Найден «глаз» Чирп-линейки v9.0: u*={:.3} → поправка шага {:+.4}% (SNR {:.1}×){warn}",
+        u_star, eps_pct, snr
+    );
+    Ok(ChirpEyeResult { u_star, eps_pct, snr, summary })
+}
+
 pub fn auto_trace_vernier_from_photo(
     photo: &SourcePhoto,
     ellipse: &EllipseFit,
@@ -914,6 +1072,8 @@ pub fn auto_trace_vernier_from_photo(
     }
     let inverted_contrast = score_inv > score_norm;
     let m8_offset_deg = if inverted_contrast { 11.25 } else { 33.75 };
+    let w_odd_sum: f64 = raw_odd.iter().map(|x| x.3 * x.3).sum::<f64>().max(1e-6);
+    let m8_coherence = score_norm.max(score_inv) / w_odd_sum;
 
     let mut all_rings: Vec<PhotoRingDetection> = Vec::with_capacity(NUM_BANDS);
     for &(u, ang_u, conf) in &coarse_unwrapped {
@@ -970,9 +1130,14 @@ pub fn auto_trace_vernier_from_photo(
     let mean_conf = all_rings.iter().map(|d| d.confidence).sum::<f64>() / (all_rings.len() as f64);
     let proj_lbl = if ellipse.is_projective { "проекция 3D" } else { "эллипс" };
     let pol_lbl = if inverted_contrast { "инверт. контраст" } else { "прямой контраст" };
+    let warn_txt = if m8_coherence < 0.35 {
+        " ⚠ НИЗКАЯ КОГЕРЕНТНОСТЬ: на диске, похоже, концентрические кольца (>2.5 витков). Сначала прожгите Чирп-линейку (Этап 2A)!"
+    } else {
+        ""
+    };
     let summary = format!(
-        "Авто-трекинг Vernier v8.0 (20 полос m=2+m=8, {proj_lbl}, {pol_lbl}): суммарный сдвиг {:+.1}° (уверенность {:.0}%)",
-        last_drift, mean_conf * 100.0
+        "Авто-трекинг Vernier v9.0 (20 полос m=2+m=8, {proj_lbl}, {pol_lbl}): сдвиг {:+.1}° (увер. {:.0}%, когер. {:.0}%){warn_txt}",
+        last_drift, mean_conf * 100.0, (m8_coherence.clamp(0.0, 1.0)) * 100.0
     );
     Ok(PhotoTraceResult {
         rings: all_rings,
@@ -1224,6 +1389,56 @@ mod tests {
         let tr = auto_trace_vernier_from_photo(&photo, &fit, r_in, r_out).unwrap();
         let outer_drift = tr.drift_knots.last().unwrap().1;
         assert!((outer_drift - 135.0).abs() < 3.0, "outer_drift={outer_drift}");
+    }
+
+    #[test]
+    fn test_chirp_eye_auto_detector_recovers_147_turns_under_rainbow_glare() {
+        let arita = &builtin_presets()[0];
+        let mut s = RenderSettings::from_preset(arita);
+        s.calibration_mode = true;
+        s.calibration_pattern = CalibrationPatternMode::CoarsePitchSweep;
+        s.pitch_sweep_span_pct = 0.50;
+
+        let r_in = s.inner_radius_mm;
+        let r_out = s.outer_radius_mm;
+        let geo = SpiralGeometry::new(arita.media_type, &s);
+        let p_mm = geo.avg_pitch_um() * 1e-3;
+        let eps_true = 0.0032;
+        let r_out_true = (r_in * r_in + (r_out * r_out - r_in * r_in) * (1.0 + eps_true)).sqrt();
+
+        let sz = 640usize;
+        let mut rgba = vec![0u8; sz * sz * 4];
+        let el = EllipseFit::from_affine(320.0, 320.0, 260.0, 220.0, 0.25);
+        let span = r_out - r_in;
+        let a_c = 2.0 * 0.005 / span;
+        let b_c = -0.005 - a_c * r_in;
+        let coeff = std::f64::consts::PI / p_mm;
+        let phi_at = |r: f64| -> f64 {
+            coeff * (0.5 * a_c * r * r + b_c * r - a_c * r_in * r_in * r.ln() + b_c * r_in * r_in / r)
+        };
+        let phi0 = phi_at(r_in);
+
+        for y in 0..sz {
+            for x in 0..sz {
+                let (xm, ym) = el.photo_px_to_disc_mm(x as f64, y as f64);
+                let r = (xm * xm + ym * ym).sqrt();
+                let mut v = 25.0;
+                if r >= r_in && r <= r_out {
+                    let th = ym.atan2(xm);
+                    let net_phi = (phi_at(r) - phi0) - coeff * eps_true * (r + r_in * r_in / r);
+                    let sig = if (4.0 * (th - net_phi)).cos() >= 0.0 { 18.0 } else { -18.0 };
+                    let rainbow = 42.0 * (2.0 * th + 0.7).cos();
+                    v = (128.0 + sig + rainbow).clamp(0.0, 255.0);
+                }
+                let i = (y * sz + x) * 4;
+                rgba[i] = v as u8; rgba[i + 1] = v as u8; rgba[i + 2] = v as u8; rgba[i + 3] = 255;
+            }
+        }
+        let photo = SourcePhoto { width: sz, height: sz, rgba };
+        let res = auto_detect_chirp_eye_from_photo(&photo, &el, r_in, r_out, 0.50).unwrap();
+        let upd = apply_chirp_u_selection(arita.media_type, &s, res.u_star, 0.50);
+        assert!(res.snr > 2.5, "snr={}", res.snr);
+        assert!((upd.outer_radius_mm - r_out_true).abs() < 0.004, "est={} true={}", upd.outer_radius_mm, r_out_true);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::calibration::visual::{
-    apply_pitch_sweep_selection, auto_trace_vernier_from_photo, fit_disc_homography,
-    solve_visual_phase_correction, solve_visual_phase_correction_weighted, EllipseFit,
-    PhotoTraceResult, DISC_PHYSICAL_OUTER_RADIUS_MM,
+    apply_chirp_u_selection, apply_pitch_sweep_selection, auto_detect_chirp_eye_from_photo,
+    auto_trace_vernier_from_photo, fit_disc_homography, solve_visual_phase_correction,
+    solve_visual_phase_correction_weighted, ChirpEyeResult, EllipseFit, PhotoTraceResult,
+    DISC_PHYSICAL_OUTER_RADIUS_MM,
 };
 use crate::calibration::{load_calibration_from_path, save_calibration_file, save_calibration_to_path};
 use crate::geometry::{eval_phase_spline_deg, SpiralGeometry};
@@ -64,6 +65,7 @@ pub struct CalibrationStudioState {
     center_click_norm: Option<(f64, f64)>,
     manual_spoke_clicks_norm: Vec<(f64, f64)>,
     pub last_photo_trace: Option<PhotoTraceResult>,
+    pub last_chirp_eye: Option<ChirpEyeResult>,
     pub studio_status: String,
 }
 
@@ -94,6 +96,7 @@ impl Default for CalibrationStudioState {
             center_click_norm: None,
             manual_spoke_clicks_norm: Vec::new(),
             last_photo_trace: None,
+            last_chirp_eye: None,
             studio_status: "v8.0: Прожгите мишень Vernier (2B), сфотографируйте под углом 20-30° и отметьте 5 точек по краю диска.".to_string(),
         }
     }
@@ -200,7 +203,7 @@ impl CalibrationStudioState {
         let mut out_status: Option<String> = None;
         let mut open_flag = self.open;
 
-        egui::Window::new("Студия калибровки v8.0 (Vernier m=2/8 + Эллипс + LBA-солвер)")
+        egui::Window::new("Студия калибровки v9.0 (Vernier m=2/8 + Эллипс + LBA-солвер)")
             .open(&mut open_flag)
             .default_size(egui::vec2(780.0, 640.0))
             .resizable(true)
@@ -208,15 +211,50 @@ impl CalibrationStudioState {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, StudioTab::Targets, "Этап 2: Мишени и Веер");
                     ui.selectable_value(&mut self.tab, StudioTab::VisualMatch, "Этап 3A: По виду диска");
-                    ui.selectable_value(&mut self.tab, StudioTab::PhotoVision, "Этап 3B: По фото (Vernier v8.0)");
+                    ui.selectable_value(&mut self.tab, StudioTab::PhotoVision, "Этап 3B: По фото (Чирп + Vernier v9.0)");
                     ui.selectable_value(&mut self.tab, StudioTab::SplineAndProfiles, "Этапы 4–5: Сплайн и .cfg");
                 });
                 ui.separator();
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     StudioTab::Targets => {
-                        ui.strong("Этап 2: Выбор калибровочной мишени для прожига");
-                        ui.label(egui::RichText::new("Рекомендуемый путь v8.0: прожгите мишень «Vernier v8.0 (2B)» с DSV Off, сделайте 1 фото на телефон под углом 20-30° (без блика камеры) и откройте вкладку «По фото (Vernier v8.0)».").small().weak());
+                        ui.strong("Быстрый мастер калибровки 1:1 (минимум кликов, v9.0)");
+                        ui.label(egui::RichText::new("Если на диске выходят концентрические кольца — жмите «Шаг 1 (Чирп)». Когда лучи уже видны — жмите «Шаг 2 (Vernier)». После фото переходите к своей картинке.").small().weak());
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(egui::RichText::new("⚡ Шаг 1: Чирп-линейка (убрать кольца)").strong()).clicked() {
+                                self.push_undo(settings, "До Шага 1 (Чирп)");
+                                settings.pitch_linear = 0.0;
+                                settings.pitch_quadratic = 0.0;
+                                settings.pitch_cubic = 0.0;
+                                settings.phase_corr_knots.clear();
+                                settings.calibration_mode = true;
+                                settings.calibration_pattern = CalibrationPatternMode::CoarsePitchSweep;
+                                settings.dvd_dsv_mode = DvdDsvMode::Off;
+                                if settings.pitch_sweep_span_pct < 0.20 {
+                                    settings.pitch_sweep_span_pct = 0.50;
+                                }
+                                self.studio_status = "Шаг 1 готов: p1..p3/сплайн сброшены, включена Чирп-линейка v9.0 (±0.50%, DSV Off). Экспортируйте ISO и прожгите диск.".to_string();
+                                out_status = Some(self.studio_status.clone());
+                                changed = true;
+                            }
+                            if ui.button(egui::RichText::new("⚡ Шаг 2: Vernier (доводка 1:1)").strong()).clicked() {
+                                settings.calibration_mode = true;
+                                settings.calibration_pattern = CalibrationPatternMode::MultiZoneSpokes;
+                                settings.dvd_dsv_mode = DvdDsvMode::Off;
+                                self.studio_status = "Шаг 2 готов: включена мишень Vernier v9.0 (DSV Off). Экспортируйте ISO и прожгите диск.".to_string();
+                                out_status = Some(self.studio_status.clone());
+                                changed = true;
+                            }
+                            if ui.button("✓ Выключить мишень (к картинке)").clicked() {
+                                settings.calibration_mode = false;
+                                self.studio_status = "Режим мишени выключен — можно экспортировать основное изображение 1:1.".to_string();
+                                out_status = Some(self.studio_status.clone());
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.strong("Тонкие настройки мишени:");
                         ui.add_space(6.0);
                         for mode in [
                             CalibrationPatternMode::CoarsePitchSweep,
@@ -243,23 +281,44 @@ impl CalibrationStudioState {
                         });
                         ui.add_space(10.0);
                         egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.strong("Этап 2A: Применить результат «Веера поиска шага v8.0» (8 колец)");
+                            ui.strong("Этап 2A: Самофокусирующаяся Чирп-линейка шага v9.0 (убирает концентрические кольца!)");
                             ui.label(egui::RichText::new("На диске с Веером найдите кольцо (1 = центр .. 8 = край) с самыми прямыми полосами и выберите его номер:").small().weak());
+                            ui.label(egui::RichText::new("Если на диске вместо лучей выходят тонкие концентрические кольца — прожгите эту мишень (сбросив p1..p3/сплайн). В одном радиусе кольца раскроются в 4 чётких «глаза» — программа найдёт его по фото за 1 клик!").small().weak());
                             ui.horizontal(|ui| {
-                                ui.label("Диапазон разброса Веера (±%):");
-                                for &(lbl, val) in &[("±0.04% (точный)", 0.04), ("±0.16% (стандарт)", 0.16), ("±0.40% (широкий)", 0.40)] {
+                                ui.label("Диапазон Чирпа (±%):");
+                                for &(lbl, val) in &[("±0.20% (±90 вит.)", 0.20), ("±0.50% (±230 вит.)", 0.50), ("±1.20% (±550 вит.)", 1.20)] {
                                     if ui.selectable_label((settings.pitch_sweep_span_pct - val).abs() < 1e-4, lbl).clicked() {
                                         settings.pitch_sweep_span_pct = val;
                                         changed = true;
                                     }
                                 }
                             });
-                            ui.add(egui::Slider::new(&mut self.sweep_selected_ring, 1.0..=8.0).step_by(0.1).text("Самое прямое кольцо (1..8)"));
-                            if ui.button("Применить поправку Веера шага и сохранить").clicked() {
-                                self.push_undo(settings, "До Веера шага (2A)");
+                            if ui.button(egui::RichText::new("Сбросить p1..p3/сплайн + Включить Чирп-линейку v9.0 (DSV Off)").strong()).clicked() {
+                                self.push_undo(settings, "До сброса под Чирп-линейку");
+                                settings.pitch_linear = 0.0;
+                                settings.pitch_quadratic = 0.0;
+                                settings.pitch_cubic = 0.0;
+                                settings.phase_corr_knots.clear();
+                                settings.calibration_mode = true;
+                                settings.calibration_pattern = CalibrationPatternMode::CoarsePitchSweep;
+                                settings.dvd_dsv_mode = DvdDsvMode::Off;
+                                if settings.pitch_sweep_span_pct < 0.20 {
+                                    settings.pitch_sweep_span_pct = 0.50;
+                                }
+                                self.studio_status = "Сброшены p1..p3/сплайн и включена Чирп-линейка v9.0 (±0.50%). Экспортируйте ISO, прожгите и сфотографируйте диск!".to_string();
+                                out_status = Some(self.studio_status.clone());
+                                changed = true;
+                            }
+                            ui.add(egui::Slider::new(&mut self.sweep_selected_ring, 1.0..=8.0).step_by(0.1).text("Ручная позиция «глаза» (1=центр .. 8=край)"));
+                            if ui.button("Применить ручную позицию Чирпа и сохранить").clicked() {
+                                self.push_undo(settings, "До Чирп-линейки (2A)");
                                 let upd = apply_pitch_sweep_selection(media, settings, self.sweep_selected_ring, settings.pitch_sweep_span_pct);
                                 settings.outer_radius_mm = upd.outer_radius_mm;
-                                Self::save_current_to_disk(media, settings, "Stage 2A Pitch-Sweep v8.0", 0.0);
+                                settings.pitch_linear = 0.0;
+                                settings.pitch_quadratic = 0.0;
+                                settings.pitch_cubic = 0.0;
+                                settings.phase_corr_knots.clear();
+                                Self::save_current_to_disk(media, settings, "Stage 2A Pitch-Chirp v9.0", 0.0);
                                 self.studio_status = upd.summary.clone();
                                 out_status = Some(upd.summary);
                                 changed = true;
@@ -380,6 +439,7 @@ impl CalibrationStudioState {
                                         self.center_click_norm = None;
                                         self.manual_spoke_clicks_norm.clear();
                                         self.last_photo_trace = None;
+                                    self.last_chirp_eye = None;
                                         self.click_mode = PhotoClickMode::FitRim5Points;
                                         self.studio_status = "Фото загружено. Кликните 5 точек по внешнему пластиковому краю диска (120 мм).".to_string();
                                     }
@@ -440,7 +500,26 @@ impl CalibrationStudioState {
                                                 self.photo_cx_norm = nx.clamp(0.05, 0.95);
                                                 self.photo_cy_norm = ny.clamp(0.05, 0.95);
                                                 self.click_mode = PhotoClickMode::None;
-                                                self.studio_status = "3D-проекция (гомография полюс-поляра) активна! Проверьте совпадение жёлтого кольца шпинделя и нажмите «Авто-поиск Vernier v8.0».".to_string();
+                                                let el_now = self.current_ellipse(pw, ph);
+                                                if settings.calibration_pattern == CalibrationPatternMode::CoarsePitchSweep {
+                                                    match auto_detect_chirp_eye_from_photo(&photo, &el_now, settings.inner_radius_mm, settings.outer_radius_mm, settings.pitch_sweep_span_pct) {
+                                                        Ok(ch) => {
+                                                            self.studio_status = format!("3D-проекция ✓ | {} Нажмите «⚡ Применить»!", ch.summary);
+                                                            self.last_chirp_eye = Some(ch);
+                                                            self.last_photo_trace = None;
+                                                        }
+                                                        Err(e) => self.studio_status = e,
+                                                    }
+                                                } else {
+                                                    match auto_trace_vernier_from_photo(&photo, &el_now, settings.inner_radius_mm, settings.outer_radius_mm) {
+                                                        Ok(tr) => {
+                                                            self.studio_status = format!("3D-проекция ✓ | {} Нажмите «⚡ Применить»!", tr.summary);
+                                                            self.last_photo_trace = Some(tr);
+                                                            self.last_chirp_eye = None;
+                                                        }
+                                                        Err(e) => self.studio_status = e,
+                                                    }
+                                                }
                                             }
                                             PhotoClickMode::ManualSpokePoints => self.manual_spoke_clicks_norm.push((nx, ny)),
                                             PhotoClickMode::None => {}
@@ -454,6 +533,10 @@ impl CalibrationStudioState {
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, settings.outer_radius_mm, egui::Stroke::new(1.2, egui::Color32::from_rgb(90, 235, 140)));
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, settings.inner_radius_mm, egui::Stroke::new(1.2, egui::Color32::from_rgb(120, 165, 255)));
                                 Self::draw_ellipse_ring(&p, rect, pw, ph, &el, 7.5, egui::Stroke::new(1.2, egui::Color32::from_rgb(255, 210, 90)));
+                                if let Some(ref ch) = self.last_chirp_eye {
+                                    let r_eye = settings.inner_radius_mm + ch.u_star * (settings.outer_radius_mm - settings.inner_radius_mm).max(1.0);
+                                    Self::draw_ellipse_ring(&p, rect, pw, ph, &el, r_eye, egui::Stroke::new(2.4, egui::Color32::from_rgb(255, 80, 220)));
+                                }
 
                                 for &(nx, ny) in &self.rim_clicks_norm {
                                     p.circle_filled(egui::pos2(rect.left() + nx as f32 * rect.width(), rect.top() + ny as f32 * rect.height()), 4.5, egui::Color32::YELLOW);
@@ -484,9 +567,35 @@ impl CalibrationStudioState {
                                     sl_chg |= ui.add(egui::Slider::new(&mut self.photo_rot_deg, -90.0..=90.0).text("Поворот эллипса (°)")).changed();
                                     if sl_chg { self.center_click_norm = None; }
                                     ui.add_space(6.0);
-                                    if ui.button(egui::RichText::new("3. Авто-поиск Vernier v8.0 (m=2 + m=8, антиблик)").strong()).clicked() {
+                                    if ui.button(egui::RichText::new("3A. Найти «глаз» Чирп-линейки v9.0 (если кольца!)").strong()).clicked() {
+                                        match auto_detect_chirp_eye_from_photo(&photo, &el, settings.inner_radius_mm, settings.outer_radius_mm, settings.pitch_sweep_span_pct) {
+                                            Ok(ch) => {
+                                                self.studio_status = ch.summary.clone();
+                                                self.last_chirp_eye = Some(ch);
+                                                self.last_photo_trace = None;
+                                            }
+                                            Err(e) => self.studio_status = e,
+                                        }
+                                    }
+                                    if let Some(ch) = self.last_chirp_eye.clone() {
+                                        if ui.button(egui::RichText::new(format!("⚡ Применить Чирп (u*={:.3}, {:+.4}%)", ch.u_star, ch.eps_pct)).strong()).clicked() {
+                                            self.push_undo(settings, "До Чирп-линейки по фото (v9.0)");
+                                            let upd = apply_chirp_u_selection(media, settings, ch.u_star, settings.pitch_sweep_span_pct);
+                                            settings.outer_radius_mm = upd.outer_radius_mm;
+                                            settings.pitch_linear = 0.0;
+                                            settings.pitch_quadratic = 0.0;
+                                            settings.pitch_cubic = 0.0;
+                                            settings.phase_corr_knots.clear();
+                                            Self::save_current_to_disk(media, settings, "Stage 2A Photo Chirp v9.0", 0.0);
+                                            self.studio_status = upd.summary.clone();
+                                            out_status = Some(upd.summary);
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    if ui.button(egui::RichText::new("3B. Авто-поиск Vernier v9.0 (m=2 + m=8, антиблик)").strong()).clicked() {
                                         match auto_trace_vernier_from_photo(&photo, &el, settings.inner_radius_mm, settings.outer_radius_mm) {
-                                            Ok(tr) => { self.studio_status = tr.summary.clone(); self.last_photo_trace = Some(tr); }
+                                            Ok(tr) => { self.studio_status = tr.summary.clone(); self.last_photo_trace = Some(tr); self.last_chirp_eye = None; }
                                             Err(e) => self.studio_status = e,
                                         }
                                     }
@@ -516,7 +625,7 @@ impl CalibrationStudioState {
                                                     settings.pitch_quadratic = upd.pitch_quadratic;
                                                     settings.pitch_cubic = upd.pitch_cubic;
                                                     settings.phase_corr_knots = upd.phase_corr_knots;
-                                                    Self::save_current_to_disk(media, settings, "Stage 3B Manual Photo v8.0", upd.final_residual_rms_deg);
+                                                    Self::save_current_to_disk(media, settings, "Stage 3B Manual Photo v9.0", upd.final_residual_rms_deg);
                                                     self.studio_status = upd.summary.clone();
                                                     out_status = Some(upd.summary);
                                                     changed = true;
@@ -527,7 +636,7 @@ impl CalibrationStudioState {
                                     }
                                     if let Some(tr) = self.last_photo_trace.clone() {
                                         ui.add_space(4.0);
-                                        if ui.button(egui::RichText::new("4. Применить авто-калибровку Vernier v8.0").strong()).clicked() {
+                                        if ui.button(egui::RichText::new("⚡ Применить авто-калибровку Vernier v9.0 (1 клик)").strong()).clicked() {
                                             self.push_undo(settings, "До авто-калибровки по фото (v8.0)");
                                             match solve_visual_phase_correction_weighted(media, settings, &tr.weighted_drift_obs, self.absorb_into_poly) {
                                                 Ok(upd) => {
@@ -537,7 +646,7 @@ impl CalibrationStudioState {
                                                     settings.pitch_quadratic = upd.pitch_quadratic;
                                                     settings.pitch_cubic = upd.pitch_cubic;
                                                     settings.phase_corr_knots = upd.phase_corr_knots;
-                                                    Self::save_current_to_disk(media, settings, "Stage 3B Vernier v8.0", upd.final_residual_rms_deg);
+                                                    Self::save_current_to_disk(media, settings, "Stage 3B Vernier v9.0", upd.final_residual_rms_deg);
                                                     self.studio_status = upd.summary.clone();
                                                     out_status = Some(upd.summary);
                                                     changed = true;
@@ -605,7 +714,7 @@ impl CalibrationStudioState {
                                 {
                                     let geo = SpiralGeometry::new(media, settings);
                                     let res = CalibrationResult {
-                                        drive_model: "LaserDiscArt v8.0 Studio".to_string(),
+                                        drive_model: "LaserDiscArt v9.0 Studio".to_string(),
                                         rpm: 0.0,
                                         steps_used: settings.phase_corr_knots.len().max(4),
                                         total_sectors: settings.total_sectors,

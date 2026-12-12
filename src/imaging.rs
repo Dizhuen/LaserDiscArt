@@ -187,13 +187,25 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
 
     match s.calibration_pattern {
         CalibrationPatternMode::CoarsePitchSweep => {
+            // v9.0 Continuous Self-Focusing Stationary-Phase Pitch-Chirp Ruler (m=4):
+            // Sweeps synthetic pitch offset linearly from -half_span at r_in to +half_span at r_out.
+            // Works even when initial error is +/- 500 full turns (concentric rings everywhere else,
+            // opening into 4 unmistakable stationary "cat's eyes" right at u* where eps(u*) = eps_true!).
             let total_l = if s.channel_bit_length_nm > 1.0 {
                 (s.total_sectors as f64) * 38_688.0 * (s.channel_bit_length_nm * 1e-6)
             } else {
                 (s.total_sectors as f64 / 75.0) * s.linear_velocity_mm_s.max(100.0)
             };
             let avg_pitch = (std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) / total_l.max(1.0)).max(1e-5);
-            let half_span = s.pitch_sweep_span_pct.clamp(0.01, 2.0) / 100.0;
+            let half_span = s.pitch_sweep_span_pct.clamp(0.02, 2.5) / 100.0;
+            let a_c = 2.0 * half_span / span.max(1.0);
+            let b_c = -half_span - a_c * inner_r;
+            let r_in2 = inner_r * inner_r;
+            let coeff = std::f64::consts::PI / avg_pitch;
+            let phi_at = |r: f64| -> f64 {
+                coeff * (0.5 * a_c * r * r + b_c * r - a_c * r_in2 * r.ln() + b_c * r_in2 / r)
+            };
+            let phi0 = phi_at(inner_r);
 
             for y in 0..size {
                 let dy_mm = (y as f64 - half) * mm_per_px;
@@ -204,29 +216,10 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
                     if r < inner_r || r > outer_r {
                         continue;
                     }
-                    let u = ((r - inner_r) / span).clamp(0.0, 0.999999);
-                    let ring_idx = (u * 8.0).floor() as usize;
-                    let u_local = u * 8.0 - (ring_idx as f64);
-                    let r_mid = inner_r + ((ring_idx as f64 + 0.5) / 8.0) * span;
-                    let eps_k = ((ring_idx as f64 - 3.5) / 3.5) * half_span;
-
-                    let radial_int = (r - r_mid) + inner_r * inner_r * (1.0 / r - 1.0 / r_mid);
-                    let twist_deg = eps_k * (180.0 / avg_pitch) * radial_int;
-                    let mut ang = (dy_mm.atan2(dx_mm).to_degrees() - twist_deg).rem_euclid(360.0);
-                    if ang < 0.0 {
-                        ang += 360.0;
-                    }
-
-                    let mut val: u8 = if (((ang / 45.0) as usize) & 1) == 0 { 1 } else { 0 };
-                    if u_local < 0.045 || u_local > 0.955 {
-                        val = if ring_idx % 2 == 0 { 1 } else { 0 };
-                    }
-                    if (0.08..=0.20).contains(&u_local) && ang < (ring_idx as f64 + 1.0) * 8.0 {
-                        if ((ang / 4.0) as usize) & 1 == 0 {
-                            val ^= 1;
-                        }
-                    }
-                    if val != 0 {
+                    let phi_chirp = phi_at(r) - phi0;
+                    let th = dy_mm.atan2(dx_mm) - phi_chirp;
+                    // Pure m=4 high-contrast binary sectors (immune to m=1/m=2 rainbow lamp glare)
+                    if (4.0 * th).cos() >= 0.0 {
                         grid[row_off + x] = 255;
                     }
                 }
