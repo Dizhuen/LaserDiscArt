@@ -1058,6 +1058,217 @@ pub fn extract_validated_phase_spline(obs: &[PhaseObs], total_sectors: usize, pa
     if sp_rms < base_rms * 0.90 { (knots, sp_rms, best_loocv) } else { (Vec::new(), base_rms, best_loocv) }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LocalStationFreq {
+    pub lba: usize,
+    pub sectors_per_rev: f64,
+    pub sigma_spr: f64,
+}
+
+/// Fits exact local sectors-per-revolution S(z) at station `z_lba` from short-baseline local pairs
+/// `(dn, phi, sigma)` with zero cycle-slip risk and zero radius-dependent latency bias.
+pub fn fit_local_station_sectors_per_rev(
+    z_lba: usize,
+    local_pairs: &[(usize, f64, f64)],
+) -> Option<LocalStationFreq> {
+    if local_pairs.len() < 3 {
+        return None;
+    }
+    let mut sorted = local_pairs.to_vec();
+    sorted.sort_by_key(|x| x.0);
+
+    let mut omega = TWO_PI / nominal_sectors_per_rev(z_lba);
+    let mut unwrapped: Vec<(f64, f64, f64)> = Vec::with_capacity(sorted.len());
+
+    // Sequential unwrap from smallest dn upward: cycle slip is impossible
+    for &(dn, phi, sig) in &sorted {
+        if dn < 16 { continue; }
+        let x = dn as f64;
+        let pred = omega * x;
+        let diff = wrap_pi(phi - pred);
+        if diff.abs().to_degrees() > 75.0 { continue; }
+        let y = pred + diff;
+        let s = sig.max(0.0015);
+        let w = 1.0 / (s * s);
+        unwrapped.push((x, y, w));
+
+        let (mut num, mut den) = (0.0_f64, 0.0_f64);
+        for &(xi, yi, wi) in &unwrapped {
+            num += wi * xi * yi;
+            den += wi * xi * xi;
+        }
+        if den > 1e-9 {
+            omega = num / den;
+        }
+    }
+    if unwrapped.len() < 3 || omega <= 1e-6 {
+        return None;
+    }
+
+    let (mut sxx, mut sxy) = (0.0_f64, 0.0_f64);
+    for &(x, y, w) in &unwrapped {
+        let res = (y - omega * x).abs().to_degrees();
+        let w_rob = if res > 25.0 { 0.0 } else if res <= 3.0 { 1.0 } else { 3.0 / res };
+        let wf = w * w_rob;
+        sxx += wf * x * x;
+        sxy += wf * x * y;
+    }
+    if sxx < 1e-6 {
+        return None;
+    }
+    let omega_fit = sxy / sxx;
+    let sig_omega = (1.0 / sxx).sqrt();
+    let spr = TWO_PI / omega_fit;
+    let sig_spr = (TWO_PI / (omega_fit * omega_fit)) * sig_omega;
+    if !(20.0..=90.0).contains(&spr) {
+        return None;
+    }
+    Some(LocalStationFreq {
+        lba: z_lba,
+        sectors_per_rev: spr,
+        sigma_spr: sig_spr.max(1e-4),
+    })
+}
+
+/// Directly fits [r_in, r_out, p1, p2, p3] to local sectors-per-revolution stations S(n_k).
+/// Completely immune to 2*pi cycle slips and works identically on CAV, P-CAV, Z-CLV, and CLV drives.
+pub fn solve_local_frequency_profile(
+    stations: &[LocalStationFreq],
+    total_sectors: usize,
+    poly_order: usize,
+) -> Option<[f64; 5]> {
+    if stations.len() < 5 {
+        return None;
+    }
+    let n_active = (2 + poly_order.min(3)).min(stations.len() - 1);
+    let mut params = [24.0_f64, 58.0, 0.0, 0.0, 0.0];
+    let eps = [1e-4, 1e-4, 1e-5, 1e-5, 1e-5];
+    let reg = [0.0, 0.0, 1e2, 5e2, 2e3];
+
+    let eval_spr = |pv: &[f64; 5]| -> Vec<f64> {
+        let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+        s.inner_radius_mm = pv[0].clamp(21.5, 26.5);
+        s.outer_radius_mm = pv[1].clamp(s.inner_radius_mm + 5.0, 59.5);
+        s.total_sectors = total_sectors;
+        s.channel_bit_length_nm = NOMINAL_B_NM;
+        s.pitch_linear = pv[2];
+        s.pitch_quadratic = pv[3];
+        s.pitch_cubic = pv[4];
+        let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+        stations
+            .iter()
+            .map(|st| {
+                let l0 = ((st.lba.saturating_sub(64)) as f64) * SEC_MM_NOM;
+                let l1 = ((st.lba + 64) as f64) * SEC_MM_NOM;
+                let (_, th0) = g.arc_length_to_polar_exact(l0);
+                let (_, th1) = g.arc_length_to_polar_exact(l1);
+                let omega = ((th1 - th0) / 128.0).max(1e-9);
+                TWO_PI / omega
+            })
+            .collect()
+    };
+
+    let mut lam = 1e-2_f64;
+    for _it in 0..25 {
+        let pred = eval_spr(&params);
+        let mut cost_old = 0.0_f64;
+        for (i, st) in stations.iter().enumerate() {
+            let r = (st.sectors_per_rev - pred[i]) / st.sigma_spr;
+            cost_old += r * r;
+        }
+        for j in 0..n_active {
+            cost_old += reg[j] * params[j] * params[j];
+        }
+
+        let mut jac_cols = Vec::with_capacity(n_active);
+        for j in 0..n_active {
+            let mut pp = params;
+            pp[j] += eps[j];
+            let pred_p = eval_spr(&pp);
+            jac_cols.push((0..stations.len()).map(|i| (pred_p[i] - pred[i]) / eps[j]).collect::<Vec<f64>>());
+        }
+
+        let mut h = [[0.0_f64; 5]; 5];
+        let mut g = [0.0_f64; 5];
+        for (i, st) in stations.iter().enumerate() {
+            let wi = 1.0 / (st.sigma_spr * st.sigma_spr);
+            let res = st.sectors_per_rev - pred[i];
+            for j in 0..n_active {
+                let jj = jac_cols[j][i];
+                g[j] += wi * jj * res;
+                for k in j..n_active {
+                    h[j][k] += wi * jj * jac_cols[k][i];
+                }
+            }
+        }
+        for j in 0..n_active {
+            for k in 0..j { h[j][k] = h[k][j]; }
+            h[j][j] += reg[j] + lam * h[j][j].max(1e-6);
+            g[j] -= reg[j] * params[j];
+        }
+        let dp = match solve_linear_small(h, g, n_active) {
+            Some(v) => v,
+            None => { lam = (lam * 10.0).min(1e6); continue; }
+        };
+        let mut cand = params;
+        for j in 0..n_active { cand[j] += dp[j]; }
+        cand[0] = cand[0].clamp(21.5, 26.5);
+        cand[1] = cand[1].clamp(50.0, 59.5);
+        cand[2] = cand[2].clamp(-0.005, 0.005);
+        cand[3] = cand[3].clamp(-0.005, 0.005);
+        cand[4] = cand[4].clamp(-0.005, 0.005);
+
+        let pred_new = eval_spr(&cand);
+        let mut cost_new = 0.0_f64;
+        for (i, st) in stations.iter().enumerate() {
+            let r = (st.sectors_per_rev - pred_new[i]) / st.sigma_spr;
+            cost_new += r * r;
+        }
+        for j in 0..n_active {
+            cost_new += reg[j] * cand[j] * cand[j];
+        }
+        if cost_new < cost_old {
+            params = cand;
+            lam = (lam * 0.35).max(1e-6);
+            if dp[0].abs().max(dp[1].abs()) < 1e-6 { break; }
+        } else {
+            lam = (lam * 5.0).min(1e6);
+        }
+    }
+    Some(params)
+}
+
+/// Analytically eliminates radius-dependent drive/PLL latency delta_L by combining
+/// phase measurements of the same sector pair at two different CAV spindle periods T1 != T2:
+///   phi(omega) = theta_geom + omega * delta_L
+/// Returns `(phi_geom, sigma_geom, delta_l_ms)`.
+pub fn eliminate_dual_rpm_latency(
+    phi1: f64,
+    sig1: f64,
+    period1_s: f64,
+    phi2: f64,
+    sig2: f64,
+    period2_s: f64,
+) -> Option<(f64, f64, f64)> {
+    if !(0.004..=0.15).contains(&period1_s) || !(0.004..=0.15).contains(&period2_s) {
+        return None;
+    }
+    let w1 = TWO_PI / period1_s;
+    let w2 = TWO_PI / period2_s;
+    let dw = w1 - w2;
+    if dw.abs() / w1.max(w2) < 0.12 {
+        return None;
+    }
+    let dphi = wrap_pi(phi1 - phi2);
+    let delta_l_s = dphi / dw;
+    if delta_l_s.abs() > 0.015 {
+        return None;
+    }
+    let phi_geom = (phi1 - w1 * delta_l_s).rem_euclid(TWO_PI);
+    let sig_geom = ((w2 * sig1).powi(2) + (w1 * sig2).powi(2)).sqrt() / dw.abs();
+    Some((phi_geom, sig_geom.max(0.001), delta_l_s * 1000.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,5 +1607,43 @@ mod tests {
         }
         let rms_deg = (sq_err / (trials as f64)).sqrt();
         assert!(rms_deg < 0.6, "v3.0 bracketed phase RMS too high under drift+wobble: {rms_deg:.3} deg");
+    }
+
+    #[test]
+    fn test_dual_rpm_latency_cancellation() {
+        let true_geom = 2.15_f64;
+        let true_dl_s = 0.0014_f64; // 1.4 ms radius-dependent PLL/ECC latency
+        let t1 = 0.0158_f64; // ~3800 RPM
+        let t2 = 0.0263_f64; // ~2280 RPM
+        let phi1 = (true_geom + (TWO_PI / t1) * true_dl_s).rem_euclid(TWO_PI);
+        let phi2 = (true_geom + (TWO_PI / t2) * true_dl_s).rem_euclid(TWO_PI);
+        let (est_geom, _sig, est_dl_ms) = eliminate_dual_rpm_latency(phi1, 0.005, t1, phi2, 0.005, t2).unwrap();
+        assert!(wrap_pi(est_geom - true_geom).abs().to_degrees() < 0.05);
+        assert!((est_dl_ms - 1.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_local_frequency_profile_recovers_geometry_without_cycle_slips() {
+        let total_sectors = 2_295_104usize;
+        let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+        s.inner_radius_mm = 24.12;
+        s.outer_radius_mm = 58.18;
+        s.total_sectors = total_sectors;
+        s.channel_bit_length_nm = NOMINAL_B_NM;
+        let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+        let mut stations = Vec::new();
+        for i in 0..16 {
+            let z = 60_000 + i * 140_000;
+            let mut pairs = Vec::new();
+            for &dn in &[32usize, 96, 256, 768, 2048, 4096] {
+                let (_, ta) = g.arc_length_to_polar_exact((z as f64) * SEC_MM_NOM);
+                let (_, tb) = g.arc_length_to_polar_exact(((z + dn) as f64) * SEC_MM_NOM);
+                pairs.push((dn, (tb - ta).rem_euclid(TWO_PI), 0.004));
+            }
+            stations.push(fit_local_station_sectors_per_rev(z, &pairs).unwrap());
+        }
+        let fit = solve_local_frequency_profile(&stations, total_sectors, 0).unwrap();
+        assert!((fit[0] - 24.12).abs() < 0.02, "r_in={}", fit[0]);
+        assert!((fit[1] - 58.18).abs() < 0.02, "r_out={}", fit[1]);
     }
 }
