@@ -236,41 +236,114 @@ pub fn disambiguate_period_harmonic(
         .unwrap_or(t_true)
 }
 
-pub fn extract_burst_phase(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
-    let (c0, t_fit, spread_ratio) = fit_spindle_clock_envelope(ta, t_approx)?;
-    if spread_ratio > 0.12 || tb.len() < 4 {
+/// Tukey biweight M-estimator on the unit circle.
+/// Unbiased under symmetric Laplace latency differences (E_B - 0.5*(E_A0 + E_A1))
+/// and immune to Windows scheduling preemption spikes.
+fn tukey_circular_mean(phis: &[f64]) -> Option<(f64, f64)> {
+    if phis.len() < 4 {
         return None;
     }
-
-    let mut phis = Vec::with_capacity(tb.len());
     let (mut s_sin, mut s_cos) = (0.0, 0.0);
-    for &t in tb {
-        let kf = (t - c0) / t_fit;
-        let phi = TWO_PI * kf.rem_euclid(1.0);
-        s_sin += phi.sin();
-        s_cos += phi.cos();
-        phis.push(phi);
+    for &p in phis {
+        s_sin += p.sin();
+        s_cos += p.cos();
     }
     let conc = (s_sin * s_sin + s_cos * s_cos).sqrt() / (phis.len() as f64);
     if conc < 0.45 {
         return None;
     }
-    let mu_rough = s_sin.atan2(s_cos);
+    let mut mu = s_sin.atan2(s_cos).rem_euclid(TWO_PI);
 
-    let mut inliers: Vec<f64> = phis
+    for _ in 0..6 {
+        let mut abs_d: Vec<f64> = phis.iter().map(|&p| wrap_pi(p - mu).abs()).collect();
+        abs_d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mad = percentile_sorted(&abs_d, 50.0) * 1.4826;
+        let c = (mad * 3.5).max(0.015);
+        let (mut ws, mut wc, mut wsum) = (0.0, 0.0, 0.0);
+        for &p in phis {
+            let d = wrap_pi(p - mu);
+            let u = d / c;
+            if u.abs() < 1.0 {
+                let w = (1.0 - u * u).powi(2);
+                ws += w * d.sin();
+                wc += w * d.cos();
+                wsum += w;
+            }
+        }
+        if wsum < 1e-9 {
+            break;
+        }
+        mu = (mu + ws.atan2(wc)).rem_euclid(TWO_PI);
+    }
+
+    let inliers: Vec<f64> = phis
         .iter()
-        .map(|&p| wrap_pi(p - mu_rough))
-        .filter(|&d| d.abs() <= 1.0)
+        .map(|&p| wrap_pi(p - mu))
+        .filter(|&d| d.abs() <= 0.35)
         .collect();
     if inliers.len() < 4 {
         return None;
     }
-    inliers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let q15 = percentile_sorted(&inliers, 15.0);
-    let q75 = percentile_sorted(&inliers, 75.0);
-    let phi_est = (mu_rough + q15).rem_euclid(TWO_PI);
-    let sigma_est = ((q75 - q15) / (0.5 * (inliers.len() as f64)).max(2.0)).max(0.002);
-    Some((phi_est, sigma_est, t_fit))
+    let var = inliers.iter().map(|&d| d * d).sum::<f64>() / ((inliers.len() - 1).max(1) as f64);
+    let se = (var / (inliers.len() as f64)).sqrt().max(0.0005);
+    Some((mu, se))
+}
+
+/// v3.0 Zero-Bias 3-Point Local Bracketed Phase Estimator:
+/// For each cycle `A_i -> B_i -> A_{i+1}`, computes the exact local spindle period
+/// `T_i = (A_{i+1} - A_i) / round((A_{i+1} - A_i) / T_approx)`, rejects cycles with
+/// OS preemption spikes or RPM glitches, and extracts exact linear-interpolated phase.
+/// Cancels thermal RPM drift and servo wobble to second order with zero one-sided bias!
+pub fn extract_burst_phase(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
+    let m = tb.len().min(ta.len().saturating_sub(1));
+    if m < 4 || !(0.004..=0.15).contains(&t_approx) {
+        return None;
+    }
+
+    let mut local_ts = Vec::with_capacity(m);
+    for i in 0..m {
+        let dt_aa = ta[i + 1] - ta[i];
+        if dt_aa <= 0.003 {
+            continue;
+        }
+        let ki = (dt_aa / t_approx).round().max(1.0);
+        let ti = dt_aa / ki;
+        if (ti - t_approx).abs() / t_approx < 0.06 {
+            local_ts.push((i, ti));
+        }
+    }
+
+    if local_ts.len() >= 4 {
+        let t_vals: Vec<f64> = local_ts.iter().map(|x| x.1).collect();
+        let t_med = percentile(&t_vals, 50.0);
+        let abs_dt: Vec<f64> = t_vals.iter().map(|&t| (t - t_med).abs()).collect();
+        let t_mad = 1.4826 * percentile(&abs_dt, 50.0);
+        let t_gate = (3.5 * t_mad).clamp(0.008 * t_med, 0.030 * t_med);
+        let mut phis = Vec::with_capacity(local_ts.len());
+        let mut clean_ts = Vec::with_capacity(local_ts.len());
+        for &(i, ti) in &local_ts {
+            if (ti - t_med).abs() <= t_gate {
+                let phi = TWO_PI * ((tb[i] - ta[i]) / ti).rem_euclid(1.0);
+                phis.push(phi);
+                clean_ts.push(ti);
+            }
+        }
+        if let Some((mu, se)) = tukey_circular_mean(&phis) {
+            let t_clean = percentile(&clean_ts, 50.0);
+            return Some((mu, se, t_clean));
+        }
+    }
+
+    let (c0, t_fit, spread_ratio) = fit_spindle_clock_envelope(ta, t_approx)?;
+    if spread_ratio > 0.12 {
+        return None;
+    }
+    let phis: Vec<f64> = tb
+        .iter()
+        .map(|&t| TWO_PI * ((t - c0) / t_fit).rem_euclid(1.0))
+        .collect();
+    let (mu, se) = tukey_circular_mean(&phis)?;
+    Some((mu, se, t_fit))
 }
 
 pub fn solve_stage1_coherence(obs: &[PhaseObs]) -> Result<(f64, f64), String> {
@@ -368,7 +441,7 @@ pub fn unwrap_and_fit_uv(obs: &[PhaseObs], u_init: f64, v_init: f64) -> (f64, f6
             let pred = theta_uv(o.nb as f64, u, v) - theta_uv(o.na as f64, u, v);
             let diff = wrap_pi(o.phi - pred);
             if diff.abs().to_degrees() <= 65.0 {
-                let s = o.sigma.max(0.004);
+                let s = o.sigma.max(0.0015);
                 unwrapped.push((o.na, o.nb, pred + diff, 1.0 / (s * s)));
             }
         }
@@ -491,15 +564,28 @@ pub fn solve_full_poly_lm(
     let pitch_mm_0 = v_init * NOMINAL_B_MM;
     let total_len = (total_sectors as f64) * SEC_MM_NOM;
     let r_out_0 = (r_in_0 * r_in_0 + (pitch_mm_0 * total_len) / std::f64::consts::PI).sqrt();
+    solve_full_poly_lm_warm(
+        obs,
+        total_sectors,
+        [r_in_0, r_out_0, 0.0, 0.0, 0.0],
+        poly_order,
+    )
+}
 
-    let mut params = [r_in_0, r_out_0, 0.0, 0.0, 0.0];
+pub fn solve_full_poly_lm_warm(
+    obs: &[PhaseObs],
+    total_sectors: usize,
+    init_params: [f64; 5],
+    poly_order: usize,
+) -> (f64, f64, f64, f64, f64, f64, usize) {
+    let mut params = init_params;
     let n_active = 2 + poly_order.min(3);
     let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
     let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
     let w0: Vec<f64> = obs
         .iter()
         .map(|o| {
-            let s = o.sigma.max(0.004);
+            let s = o.sigma.max(0.0015);
             1.0 / (s * s)
         })
         .collect();
@@ -947,5 +1033,40 @@ mod tests {
             let th_sol = theta_uv(lba as f64, u, v);
             assert!((th_geo - th_sol).abs().to_degrees() < 0.25, "lba={lba}: geo={th_geo}, sol={th_sol}");
         }
+    }
+
+    #[test]
+    fn test_v3_bracketed_phase_beats_drift_and_wobble() {
+        let mut rng = SimRng(777);
+        let true_phi = 1.2345_f64;
+        let mut sq_err = 0.0;
+        let trials = 40usize;
+        for _ in 0..trials {
+            let mut t = 0.0_f64;
+            let mut ta = Vec::with_capacity(21);
+            let mut tb = Vec::with_capacity(20);
+            let t0 = 0.0158_f64;
+            for cyc in 0..20 {
+                let t_loc = t0 * (1.0 + 0.0015 * t + 0.0012 * (TWO_PI * 0.4 * t).sin());
+                let mut ja = rng.exp(0.000045);
+                if rng.next_f64() < 0.05 { ja += 0.001 + 0.003 * rng.next_f64(); }
+                ta.push(t + ja);
+                let tb_true = t + (2.0 + true_phi / TWO_PI) * t_loc;
+                let mut jb = rng.exp(0.000045);
+                if rng.next_f64() < 0.05 { jb += 0.001 + 0.003 * rng.next_f64(); }
+                tb.push(tb_true + jb);
+                t += 5.0 * t_loc;
+                if cyc == 19 {
+                    let mut je = rng.exp(0.000045);
+                    if rng.next_f64() < 0.05 { je += 0.001 + 0.003 * rng.next_f64(); }
+                    ta.push(t + je);
+                }
+            }
+            let (est_phi, _se, _tf) = extract_burst_phase(&ta, &tb, t0).expect("burst failed");
+            let err_deg = wrap_pi(est_phi - true_phi).to_degrees();
+            sq_err += err_deg * err_deg;
+        }
+        let rms_deg = (sq_err / (trials as f64)).sqrt();
+        assert!(rms_deg < 0.6, "v3.0 bracketed phase RMS too high under drift+wobble: {rms_deg:.3} deg");
     }
 }
