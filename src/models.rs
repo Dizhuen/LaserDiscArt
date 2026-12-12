@@ -43,10 +43,117 @@ pub enum DiscMediaType { DvdMinusR, DvdPlusR, CdR }
 impl DiscMediaType { pub fn is_dvd(self) -> bool { !matches!(self, DiscMediaType::CdR) } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DitheringMode { FloydSteinberg, Atkinson, Bayer4x4, Threshold }
+pub enum DitheringMode {
+    FloydSteinberg,
+    Atkinson,
+    Stucki,
+    JarvisJudiceNinke,
+    Sierra,
+    Burkes,
+    Bayer4x4,
+    Bayer8x8,
+    BlueNoise,
+    Threshold,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode { RealisticSurface, BinaryMask }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageEffects {
+    pub auto_levels: bool,
+    pub clahe_strength: f32,
+    pub unsharp_amount: f32,
+    pub clarity_amount: f32,
+    pub dot_gain_comp: f32,
+    pub s_curve_strength: f32,
+    pub silhouette_outline_px: f32,
+    pub silhouette_outline_light: bool,
+    pub detail_outline_strength: f32,
+    pub detail_outline_threshold: f32,
+    pub detail_outline_only: bool,
+    pub dog_ink_strength: f32,
+    pub edge_glow_strength: f32,
+    pub bilateral_smooth: f32,
+    pub gaussian_blur: f32,
+    pub median_denoise: bool,
+    pub posterize_levels: u8,
+    pub emboss_strength: f32,
+    pub engraving_strength: f32,
+    pub concentric_halftone: f32,
+    pub pop_art_dots: f32,
+    pub solarize_threshold: f32,
+    pub ring_vignette: f32,
+    pub morphology_delta: i8,
+}
+
+impl Default for ImageEffects {
+    fn default() -> Self {
+        Self {
+            auto_levels: false,
+            clahe_strength: 0.0,
+            unsharp_amount: 0.0,
+            clarity_amount: 0.0,
+            dot_gain_comp: 0.0,
+            s_curve_strength: 0.0,
+            silhouette_outline_px: 0.0,
+            silhouette_outline_light: true,
+            detail_outline_strength: 0.0,
+            detail_outline_threshold: 0.14,
+            detail_outline_only: false,
+            dog_ink_strength: 0.0,
+            edge_glow_strength: 0.0,
+            bilateral_smooth: 0.0,
+            gaussian_blur: 0.0,
+            median_denoise: false,
+            posterize_levels: 0,
+            emboss_strength: 0.0,
+            engraving_strength: 0.0,
+            concentric_halftone: 0.0,
+            pop_art_dots: 0.0,
+            solarize_threshold: 0.0,
+            ring_vignette: 0.0,
+            morphology_delta: 0,
+        }
+    }
+}
+
+impl ImageEffects {
+    pub fn preset_dvd_photo_master() -> Self {
+        Self {
+            auto_levels: true,
+            clahe_strength: 0.45,
+            unsharp_amount: 0.85,
+            clarity_amount: 0.35,
+            dot_gain_comp: 0.16,
+            s_curve_strength: 0.28,
+            bilateral_smooth: 0.25,
+            ..Self::default()
+        }
+    }
+    pub fn preset_anime_outline() -> Self {
+        Self {
+            auto_levels: true,
+            unsharp_amount: 0.55,
+            bilateral_smooth: 0.55,
+            silhouette_outline_px: 3.0,
+            silhouette_outline_light: true,
+            detail_outline_strength: 0.65,
+            detail_outline_threshold: 0.12,
+            dot_gain_comp: 0.12,
+            ..Self::default()
+        }
+    }
+    pub fn preset_engraving_sketch() -> Self {
+        Self {
+            auto_levels: true,
+            bilateral_smooth: 0.35,
+            dog_ink_strength: 0.85,
+            engraving_strength: 0.45,
+            ..Self::default()
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -92,19 +199,23 @@ pub struct RenderSettings {
     pub pitch_linear: f64, pub pitch_quadratic: f64, pub pitch_cubic: f64,
     pub coverage_percent: f32, pub dvd_dsv_mode: DvdDsvMode, pub include_iso9660: bool,
     pub volume_label: String, pub use_circ_precomp: bool,
+    pub effects: ImageEffects,
+    pub export_resolution: usize,
 }
 
 impl RenderSettings {
     pub fn from_preset(p: &DiscPreset) -> Self {
         Self {
             brightness: 0.0, contrast: 10.0, gamma: 1.0, invert: false,
-            dithering: DitheringMode::FloydSteinberg, cd_four_level: false, calibration_mode: false,
+            dithering: DitheringMode::Atkinson, cd_four_level: false, calibration_mode: false,
             inner_radius_mm: p.inner_radius_mm, outer_radius_mm: p.outer_radius_mm,
             total_sectors: p.total_sectors, usable_sectors: p.usable_sectors,
             channel_bit_length_nm: p.channel_bit_length_nm, linear_velocity_mm_s: p.linear_velocity_mm_s,
             pitch_linear: p.pitch_linear, pitch_quadratic: p.pitch_quadratic, pitch_cubic: p.pitch_cubic,
             coverage_percent: 100.0, dvd_dsv_mode: DvdDsvMode::WriteSafeL1, include_iso9660: true,
             volume_label: "ARITA_DISC_ART".to_string(), use_circ_precomp: true,
+            effects: ImageEffects::preset_dvd_photo_master(),
+            export_resolution: 4096,
         }
     }
     pub fn apply_preset(&mut self, p: &DiscPreset) {

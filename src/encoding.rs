@@ -56,7 +56,7 @@ pub fn build_minimal_iso9660_header(volume_label: &str, total_sectors: u32) -> V
     fill_ascii(&mut buf, pvd + 190, 128, label);
     fill_ascii(&mut buf, pvd + 318, 128, "LASERDISCART RUST ENGINE");
     fill_ascii(&mut buf, pvd + 446, 128, "PLDS DU-8A5LH / IMGBURN");
-    fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 2.0");
+    fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 4.0");
     buf[pvd + 813..pvd + 829].copy_from_slice(b"2026121200000000");
     buf[pvd + 830..pvd + 846].copy_from_slice(b"2026121200000000");
     buf[pvd + 881] = 0x01;
@@ -131,8 +131,8 @@ fn generate_dvd_iso_inner(
                 let r = seg_r[idx] + t * (seg_r[idx + 1] - seg_r[idx]);
                 let th = seg_th[idx] + t * (seg_th[idx + 1] - seg_th[idx]);
                 // Physical DVD data side winds CLOCKWISE as LBA increases (+sin for screen Y down)
-                let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
-                let py = (half_grid + r * th.sin() * inv_outer_r) as isize;
+                let px = (half_grid + r * th.cos() * inv_outer_r).round() as isize;
+                let py = (half_grid + r * th.sin() * inv_outer_r).round() as isize;
                 let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
                 let is_bright = tone >= 128;
                 let q = match dsv_mode {
@@ -246,8 +246,8 @@ fn generate_cd_bin_cue_inner(
             let r = r0 + frac * (r1 - r0);
             let th = th0 + frac * (th1 - th0);
             // Physical CD-R data side winds CLOCKWISE as LBA increases
-            let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
-            let py = (half_grid + r * th.sin() * inv_outer_r) as isize;
+            let px = (half_grid + r * th.cos() * inv_outer_r).round() as isize;
+            let py = (half_grid + r * th.sin() * inv_outer_r).round() as isize;
             let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
             sector_raw[k] = if settings.cd_four_level { FOUR[(tone >> 6) as usize] } else if tone >= 128 { TWO[1] } else { TWO[0] };
         }
