@@ -1,4 +1,4 @@
-use crate::models::{DiscMediaType, DitheringMode, ImageEffects, PreviewMode, RenderSettings};
+use crate::models::{CalibrationPatternMode, DiscMediaType, DitheringMode, ImageEffects, PreviewMode, RenderSettings};
 use std::sync::Arc;
 
 const BAYER_4X4: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
@@ -178,75 +178,131 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
     let span = outer_r - inner_r;
     let mm_per_px = outer_r / half;
 
-    for y in 0..size {
-        // Screen Y goes down; matches physical clockwise data-side spiral (0 deg = 3 o'clock, +90 deg = 6 o'clock)
-        let dy_mm = (y as f64 - half) * mm_per_px;
-        let row_off = y * size;
-        for x in 0..size {
-            let dx_mm = (x as f64 - half) * mm_per_px;
-            let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
-            if r < inner_r || r > outer_r {
-                continue;
-            }
-            let u = (r - inner_r) / span;
-            let mut ang = dy_mm.atan2(dx_mm).to_degrees();
-            if ang < 0.0 {
-                ang += 360.0;
-            }
+    match s.calibration_pattern {
+        CalibrationPatternMode::CoarsePitchSweep => {
+            let est_turns = {
+                let total_l = if s.channel_bit_length_nm > 1.0 {
+                    (s.total_sectors as f64) * 38_688.0 * (s.channel_bit_length_nm * 1e-6)
+                } else {
+                    (s.total_sectors as f64 / 75.0) * s.linear_velocity_mm_s.max(100.0)
+                };
+                let avg_pitch = std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) / total_l.max(1.0);
+                span / avg_pitch.max(1e-5)
+            };
+            let half_span = s.pitch_sweep_span_pct.clamp(0.01, 2.0) / 100.0;
 
-            let mut val: u8 = if u < 0.035 || u > 0.965 {
-                // Inner & outer guard rings (inverted 4-quadrant polarity for crisp boundary contrast)
-                if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 }
-            } else if u < 0.18 || u > 0.82 {
-                // 4-Quadrant Coarse Carrier (90 deg sectors — survives massive uncalibrated spiral drift)
-                let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
-                // Asymmetric clockwise chirality arrow at 0..24 deg in inner bright quadrant
-                if (0.065..=0.155).contains(&u) {
-                    let on_shaft = (0.095..=0.125).contains(&u) && (5.0..=16.0).contains(&ang);
-                    let on_head = (16.0..=24.0).contains(&ang)
-                        && (u - 0.11).abs() <= 0.045 * (1.0 - (ang - 16.0) / 8.0);
-                    if on_shaft || on_head {
-                        v ^= 1;
+            for y in 0..size {
+                let dy_mm = (y as f64 - half) * mm_per_px;
+                let row_off = y * size;
+                for x in 0..size {
+                    let dx_mm = (x as f64 - half) * mm_per_px;
+                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
+                    if r < inner_r || r > outer_r {
+                        continue;
+                    }
+                    let u = ((r - inner_r) / span).clamp(0.0, 0.999999);
+                    let ring_idx = (u * 8.0).floor() as usize;
+                    let u_local = u * 8.0 - (ring_idx as f64);
+                    let u_mid = (ring_idx as f64 + 0.5) / 8.0;
+                    let eps_k = ((ring_idx as f64 - 3.5) / 3.5) * half_span;
+
+                    let twist_deg = eps_k * est_turns * 360.0 * (u - u_mid);
+                    let mut ang = (dy_mm.atan2(dx_mm).to_degrees() - twist_deg).rem_euclid(360.0);
+                    if ang < 0.0 {
+                        ang += 360.0;
+                    }
+
+                    let mut val: u8 = if (((ang / 45.0) as usize) & 1) == 0 { 1 } else { 0 };
+                    if u_local < 0.05 || u_local > 0.95 {
+                        val = if ring_idx % 2 == 0 { 1 } else { 0 };
+                    }
+                    if (0.08..=0.22).contains(&u_local) && ang < (ring_idx as f64 + 1.0) * 8.0 {
+                        if ((ang / 4.0) as usize) & 1 == 0 {
+                            val ^= 1;
+                        }
+                    }
+                    if val != 0 {
+                        grid[row_off + x] = 255;
                     }
                 }
-                // Outer 0-deg reference notch
-                if (0.845..=0.935).contains(&u) && (4.0..=12.0).contains(&ang) {
-                    v ^= 1;
-                }
-                v
-            } else if u < 0.36 || u > 0.64 {
-                // 12-Sector Medium Harmonic Ring (30 deg sectors, 3x angular sensitivity)
-                if (((ang / 30.0) as usize) & 1) == 0 { 1 } else { 0 }
-            } else if u < 0.46 {
-                // 36-Sector Fine Vernier Ring (10 deg sectors, 9x angular sensitivity)
-                if (((ang / 10.0) as usize) & 1) == 0 { 1 } else { 0 }
-            } else if u < 0.54 {
-                // Center 4-Quadrant Reference Band with crisp mid-radius ring at u = 0.50
-                let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
-                if (u - 0.50).abs() < 0.008 {
-                    v ^= 1;
-                }
-                v
-            } else {
-                // 60-Sector Ultra-Fine Siemens Ring (6 deg sectors, 15x angular sensitivity, odd per 90 deg)
-                if (((ang / 6.0) as usize) & 1) == 0 { 1 } else { 0 }
-            };
-
-            // Crisp 0.40 mm zone-separator rings (local polarity inversion)
-            for b in [0.18_f64, 0.36, 0.46, 0.54, 0.64, 0.82] {
-                if (r - (inner_r + b * span)).abs() < 0.20 {
-                    val ^= 1;
-                    break;
+            }
+        }
+        CalibrationPatternMode::VerificationGrid => {
+            for y in 0..size {
+                let dy_mm = (y as f64 - half) * mm_per_px;
+                let row_off = y * size;
+                for x in 0..size {
+                    let dx_mm = (x as f64 - half) * mm_per_px;
+                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
+                    if r < inner_r || r > outer_r {
+                        continue;
+                    }
+                    let u = ((r - inner_r) / span).clamp(0.0, 1.0);
+                    let ang = dy_mm.atan2(dx_mm).to_degrees().rem_euclid(360.0);
+                    let on_circle = ((u * 10.0) - (u * 10.0).round()).abs() < 0.035;
+                    let on_cardinal = (ang % 90.0) < 2.2 || (ang % 90.0) > 87.8;
+                    let on_spoke10 = (ang % 10.0) < 1.2 || (ang % 10.0) > 8.8;
+                    let val = if on_circle || on_cardinal || on_spoke10 { 255u8 } else { 0u8 };
+                    grid[row_off + x] = val;
                 }
             }
+        }
+        CalibrationPatternMode::MultiZoneSpokes => {
+            for y in 0..size {
+                let dy_mm = (y as f64 - half) * mm_per_px;
+                let row_off = y * size;
+                for x in 0..size {
+                    let dx_mm = (x as f64 - half) * mm_per_px;
+                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
+                    if r < inner_r || r > outer_r {
+                        continue;
+                    }
+                    let u = (r - inner_r) / span;
+                    let mut ang = dy_mm.atan2(dx_mm).to_degrees();
+                    if ang < 0.0 {
+                        ang += 360.0;
+                    }
 
-            if val != 0 {
-                grid[row_off + x] = 255;
+                    let mut val: u8 = if u < 0.035 || u > 0.965 {
+                        if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 }
+                    } else if u < 0.22 || u > 0.78 || (0.45..=0.55).contains(&u) {
+                        let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
+                        if (0.065..=0.175).contains(&u) {
+                            let on_shaft = (0.10..=0.135).contains(&u) && (5.0..=18.0).contains(&ang);
+                            let on_head = (18.0..=27.0).contains(&ang)
+                                && (u - 0.118).abs() <= 0.052 * (1.0 - (ang - 18.0) / 9.0);
+                            if on_shaft || on_head {
+                                v ^= 1;
+                            }
+                        }
+                        if (0.83..=0.93).contains(&u) && (4.0..=14.0).contains(&ang) {
+                            v ^= 1;
+                        }
+                        v
+                    } else if u < 0.36 || u > 0.64 {
+                        if (((ang / 30.0) as usize) & 1) == 0 { 1 } else { 0 }
+                    } else {
+                        if (((ang / 10.0) as usize) & 1) == 0 { 1 } else { 0 }
+                    };
+
+                    for k in 1..10usize {
+                        let b = (k as f64) * 0.1;
+                        if (r - (inner_r + b * span)).abs() < 0.18 {
+                            val ^= 1;
+                            break;
+                        }
+                    }
+
+                    if val != 0 {
+                        grid[row_off + x] = 255;
+                    }
+                }
             }
         }
     }
     grid
 }
+ 
 
 #[inline]
 fn srgb_u8_to_linear(v: u8) -> f32 {
