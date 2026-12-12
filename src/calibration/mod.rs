@@ -22,10 +22,11 @@ pub fn calibration_config_path() -> PathBuf {
 pub fn save_calibration_file(res: &CalibrationResult) -> Result<PathBuf, String> {
     let path = calibration_config_path();
     let text = format!(
-        "drive_model={}\nrpm={:.2}\nsteps_used={}\ninner_radius_mm={:.6}\nouter_radius_mm={:.6}\npitch_um={:.6}\npitch_linear={:.8}\npitch_quadratic={:.8}\npitch_cubic={:.8}\nresidual_rms_deg={:.4}\n",
+        "drive_model={}\nrpm={:.2}\nsteps_used={}\ntotal_sectors={}\ninner_radius_mm={:.6}\nouter_radius_mm={:.6}\npitch_um={:.6}\npitch_linear={:.8}\npitch_quadratic={:.8}\npitch_cubic={:.8}\nresidual_rms_deg={:.4}\n",
         res.drive_model,
         res.rpm,
         res.steps_used,
+        res.total_sectors,
         res.inner_radius_mm,
         res.outer_radius_mm,
         res.pitch_um,
@@ -50,6 +51,10 @@ pub fn load_saved_calibration() -> Option<CalibrationResult> {
         drive_model: map.get("drive_model")?.clone(),
         rpm: map.get("rpm")?.parse().ok()?,
         steps_used: map.get("steps_used")?.parse().ok()?,
+        total_sectors: map
+            .get("total_sectors")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
         inner_radius_mm: map.get("inner_radius_mm")?.parse().ok()?,
         outer_radius_mm: map.get("outer_radius_mm")?.parse().ok()?,
         pitch_um: map.get("pitch_um")?.parse().ok()?,
@@ -631,6 +636,7 @@ pub fn run_auto_calibration(
         drive_model: format!("{model} [{speed_mode}]"),
         rpm: avg_rpm,
         steps_used: inliers,
+        total_sectors,
         inner_radius_mm: r_in,
         outer_radius_mm: r_out,
         pitch_um,

@@ -9,6 +9,7 @@ pub struct CalibrationResult {
     pub drive_model: String,
     pub rpm: f64,
     pub steps_used: usize,
+    pub total_sectors: usize,
     pub inner_radius_mm: f64,
     pub outer_radius_mm: f64,
     pub pitch_um: f64,
@@ -24,7 +25,9 @@ pub const CD_BYTES_PER_SECTOR: usize = 2352;
 pub const CD_SECTORS_PER_SECOND: f64 = 75.0;
 pub const DVD_CLUSTERED_BYTE: u8 = 0x92;
 pub const DVD_DISPERSED_BYTE: u8 = 0xA5;
-pub const DVD_BRIDGE_BYTE: u8 = 0x9B;
+// EFMPlus DSV-selectable control bytes (must be <= 87 = 0x57 per ECMA-267 Annex G!)
+pub const DVD_DSV_CLUSTERED_BYTE: u8 = 0x24; // 36 <= 87, alternates DSV while preserving clustered optical density
+pub const DVD_DSV_DISPERSED_BYTE: u8 = 0x55; // 85 <= 87, alternates DSV while preserving dispersed optical density
 pub const ISO9660_HEADER_SECTORS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

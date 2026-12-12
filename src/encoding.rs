@@ -1,7 +1,8 @@
 use crate::geometry::{build_dvd_payload_bit_offsets, SpiralGeometry};
 use crate::models::{
-    DiscMediaType, RenderSettings, CD_BYTES_PER_SECTOR, CD_SECTORS_PER_SECOND, DVD_BYTES_PER_SECTOR, DVD_CHANNEL_BITS_PER_SECTOR,
-    DVD_BRIDGE_BYTE, DVD_CLUSTERED_BYTE, DVD_DISPERSED_BYTE, ISO9660_HEADER_SECTORS,
+    DiscMediaType, RenderSettings, CD_BYTES_PER_SECTOR, CD_SECTORS_PER_SECOND, DVD_BYTES_PER_SECTOR,
+    DVD_CHANNEL_BITS_PER_SECTOR, DVD_CLUSTERED_BYTE, DVD_DISPERSED_BYTE, DVD_DSV_CLUSTERED_BYTE,
+    DVD_DSV_DISPERSED_BYTE, ISO9660_HEADER_SECTORS,
 };
 use rayon::prelude::*;
 use std::fs::File;
@@ -50,14 +51,14 @@ pub fn build_minimal_iso9660_header(volume_label: &str, total_sectors: u32) -> V
     buf[pvd + 148..pvd + 152].copy_from_slice(&19u32.to_be_bytes());
     let root = pvd + 156;
     buf[root] = 34; wb32(&mut buf, root + 2, 20); wb32(&mut buf, root + 10, 2048);
-    buf[root + 18..root + 25].copy_from_slice(&[126, 12, 11, 0, 0, 0, 0]);
+    buf[root + 18..root + 25].copy_from_slice(&[126, 12, 12, 0, 0, 0, 0]);
     buf[root + 25] = 0x02; wb16(&mut buf, root + 28, 1); buf[root + 32] = 1;
     fill_ascii(&mut buf, pvd + 190, 128, label);
     fill_ascii(&mut buf, pvd + 318, 128, "LASERDISCART RUST ENGINE");
     fill_ascii(&mut buf, pvd + 446, 128, "PLDS DU-8A5LH / IMGBURN");
-    fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 1.4");
-    buf[pvd + 813..pvd + 829].copy_from_slice(b"2026121100000000");
-    buf[pvd + 830..pvd + 846].copy_from_slice(b"2026121100000000");
+    fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 2.0");
+    buf[pvd + 813..pvd + 829].copy_from_slice(b"2026121200000000");
+    buf[pvd + 830..pvd + 846].copy_from_slice(b"2026121200000000");
     buf[pvd + 881] = 0x01;
     let term = 17 * 2048; buf[term] = 0xFF; buf[term + 1..term + 6].copy_from_slice(b"CD001"); buf[term + 6] = 0x01;
     let lp = 18 * 2048; buf[lp] = 1; buf[lp + 2..lp + 6].copy_from_slice(&20u32.to_le_bytes()); buf[lp + 6..lp + 8].copy_from_slice(&1u16.to_le_bytes());
@@ -65,13 +66,24 @@ pub fn build_minimal_iso9660_header(volume_label: &str, total_sectors: u32) -> V
     let rd = 20 * 2048;
     for (idx, id) in [(0usize, 0x00u8), (34usize, 0x01u8)] {
         let o = rd + idx; buf[o] = 34; wb32(&mut buf, o + 2, 20); wb32(&mut buf, o + 10, 2048);
-        buf[o + 18..o + 25].copy_from_slice(&[126, 12, 11, 0, 0, 0, 0]);
+        buf[o + 18..o + 25].copy_from_slice(&[126, 12, 12, 0, 0, 0, 0]);
         buf[o + 25] = 0x02; wb16(&mut buf, o + 28, 1); buf[o + 32] = 1; buf[o + 33] = id;
     }
     buf
 }
 
 pub fn generate_dvd_iso(
+    output_path: &Path, tone_grid: &[u8], grid_size: usize, media_type: DiscMediaType,
+    settings: &RenderSettings, progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let res = generate_dvd_iso_inner(output_path, tone_grid, grid_size, media_type, settings, progress_num, progress_den, cancel_flag);
+    if res.is_err() {
+        let _ = std::fs::remove_file(output_path);
+    }
+    res
+}
+
+fn generate_dvd_iso_inner(
     output_path: &Path, tone_grid: &[u8], grid_size: usize, media_type: DiscMediaType,
     settings: &RenderSettings, progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -95,7 +107,7 @@ pub fn generate_dvd_iso(
 
     let half_grid = (grid_size as f64) * 0.5;
     let inv_outer_r = half_grid / geometry.r_out;
-    let use_bridge = settings.use_dsv_bridge;
+    let use_dsv = settings.use_dsv_bridge;
     const BATCH: usize = 1024;
     let mut batch_buf = vec![0u8; BATCH * DVD_BYTES_PER_SECTOR];
 
@@ -112,19 +124,26 @@ pub fn generate_dvd_iso(
             let sub_len = sector_length_mm / (SUB as f64);
             let (mut seg_r, mut seg_th) = ([0.0f64; SUB + 1], [0.0f64; SUB + 1]);
             for s in 0..=SUB { let (r, th) = geometry.arc_length_to_polar(sector_start_mm + (s as f64) * sub_len); seg_r[s] = r; seg_th[s] = th; }
-            let mut prev_q = 0u8;
             for k in 0..DVD_BYTES_PER_SECTOR {
                 let seg_pos = (bit_offsets[k] as f64 / DVD_CHANNEL_BITS_PER_SECTOR as f64) * (SUB as f64);
                 let idx = (seg_pos as usize).min(SUB - 1);
                 let t = seg_pos - (idx as f64);
                 let r = seg_r[idx] + t * (seg_r[idx + 1] - seg_r[idx]);
                 let th = seg_th[idx] + t * (seg_th[idx + 1] - seg_th[idx]);
+                // Physical DVD data side winds CLOCKWISE as LBA increases (+sin for screen Y down)
                 let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
-                let py = (half_grid - r * th.sin() * inv_outer_r) as isize;
+                let py = (half_grid + r * th.sin() * inv_outer_r) as isize;
                 let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
-                let mut q = if tone >= 128 { DVD_CLUSTERED_BYTE } else { DVD_DISPERSED_BYTE };
-                if use_bridge && q == DVD_CLUSTERED_BYTE && prev_q != DVD_CLUSTERED_BYTE && prev_q != DVD_BRIDGE_BYTE { q = DVD_BRIDGE_BYTE; }
-                prev_q = q;
+                let is_bright = tone >= 128;
+                // Every 16th byte, emit an ECMA-267 DSV-selectable byte (<= 87 = 0x57) so the burner's
+                // EFMPlus encoder can always flip polarity and keep DC balance bounded on solid areas.
+                let q = if use_dsv && (k & 15) == 0 {
+                    if is_bright { DVD_DSV_CLUSTERED_BYTE } else { DVD_DSV_DISPERSED_BYTE }
+                } else if is_bright {
+                    DVD_CLUSTERED_BYTE
+                } else {
+                    DVD_DISPERSED_BYTE
+                };
                 sector_out[k] = q ^ ks[k];
             }
         });
@@ -136,10 +155,20 @@ pub fn generate_dvd_iso(
     Ok(())
 }
 
+/// Exact ECMA-130 Red Book CD-DA CIRC pre-compensator:
+/// Forward delays per 24-byte audio frame = (2-frame even-sample delay) + (4*k C2->C1 interleaver) + (1-frame odd-symbol delay),
+/// max forward delay = 109 frames. Pre-delay = 109 - forward_delay so all 24 bytes land in the exact same physical frame on disc.
 pub struct CdCircPreCompensator { rings: [[u8; 128]; 24], head: usize }
 impl CdCircPreCompensator {
-    const PRE_DELAYS: [usize; 24] = [105, 102, 81, 78, 43, 40, 19, 16, 97, 94, 73, 70, 35, 32, 11, 8, 89, 86, 65, 62, 27, 24, 3, 0];
-    pub fn new() -> Self { Self { rings: [[0u8; 128]; 24], head: 0 } }
+    const PRE_DELAYS: [usize; 24] = [
+        107, 102, 99, 94,   // L0, R0 (even, C2 pos 0..3: fwd 2,7,10,15)
+        45, 40, 37, 32,     // L1, R1 (odd,  C2 pos 16..19: fwd 64,69,72,77)
+        91, 86, 83, 78,     // L2, R2 (even, C2 pos 4..7: fwd 18,23,26,31)
+        29, 24, 21, 16,     // L3, R3 (odd,  C2 pos 20..23: fwd 80,85,88,93)
+        75, 70, 67, 62,     // L4, R4 (even, C2 pos 8..11: fwd 34,39,42,47)
+        13, 8, 5, 0,        // L5, R5 (odd,  C2 pos 24..27: fwd 96,101,104,109)
+    ];
+    pub fn new() -> Self { Self { rings: [[0xAAu8; 128]; 24], head: 0 } }
     #[inline]
     pub fn process_frame(&mut self, desired: &[u8], out: &mut [u8]) {
         for lane in 0..24 {
@@ -155,9 +184,21 @@ pub fn generate_cd_bin_cue(
     cue_path: &Path, tone_grid: &[u8], grid_size: usize, settings: &RenderSettings,
     progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    let bin_path: PathBuf = cue_path.with_extension("bin");
+    let res = generate_cd_bin_cue_inner(cue_path, &bin_path, tone_grid, grid_size, settings, progress_num, progress_den, cancel_flag);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&bin_path);
+        let _ = std::fs::remove_file(cue_path);
+    }
+    res
+}
+
+fn generate_cd_bin_cue_inner(
+    cue_path: &Path, bin_path: &Path, tone_grid: &[u8], grid_size: usize, settings: &RenderSettings,
+    progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
     const TWO: [u8; 2] = [0xAA, 0x0D];
     const FOUR: [u8; 4] = [0xAA, 0x63, 0x10, 0x0D];
-    let bin_path: PathBuf = cue_path.with_extension("bin");
     let bin_name = bin_path.file_name().and_then(|s| s.to_str()).unwrap_or("laser_art_cd.bin");
     let geometry = SpiralGeometry::new(DiscMediaType::CdR, settings);
     let sector_length_mm = settings.linear_velocity_mm_s / CD_SECTORS_PER_SECOND;
@@ -166,7 +207,7 @@ pub fn generate_cd_bin_cue(
     progress_den.store(target_sectors as u64, Ordering::Relaxed);
     progress_num.store(0, Ordering::Relaxed);
 
-    let file = File::create(&bin_path).map_err(|e| format!("Не удалось создать BIN: {e}"))?;
+    let file = File::create(bin_path).map_err(|e| format!("Не удалось создать BIN: {e}"))?;
     let mut writer = BufWriter::with_capacity(2 * 1024 * 1024, file);
     let mut circ = if settings.use_circ_precomp { Some(CdCircPreCompensator::new()) } else { None };
     let half_grid = (grid_size as f64) * 0.5;
@@ -185,8 +226,9 @@ pub fn generate_cd_bin_cue(
             let frac = (k as f64 + 0.5) / (CD_BYTES_PER_SECTOR as f64);
             let r = r0 + frac * (r1 - r0);
             let th = th0 + frac * (th1 - th0);
+            // Physical CD-R data side winds CLOCKWISE as LBA increases
             let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
-            let py = (half_grid - r * th.sin() * inv_outer_r) as isize;
+            let py = (half_grid + r * th.sin() * inv_outer_r) as isize;
             let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
             sector_raw[k] = if settings.cd_four_level { FOUR[(tone >> 6) as usize] } else if tone >= 128 { TWO[1] } else { TWO[0] };
         }
@@ -205,20 +247,35 @@ pub fn generate_cd_bin_cue(
 }
 
 pub fn launch_imgburn(image_path: &Path, media_type: DiscMediaType) -> Result<String, String> {
-    let exe = [r"C:\Program Files (x86)\ImgBurn\ImgBurn.exe", r"C:\Program Files\ImgBurn\ImgBurn.exe"]
-        .iter().find(|p| Path::new(p).exists())
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files (x86)\ImgBurn\ImgBurn.exe"),
+        PathBuf::from(r"C:\Program Files\ImgBurn\ImgBurn.exe"),
+    ];
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(pf86).join("ImgBurn").join("ImgBurn.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("ImgBurn").join("ImgBurn.exe"));
+    }
+    let exe = candidates
+        .into_iter()
+        .find(|p| p.exists())
         .ok_or_else(|| "ImgBurn не найден в Program Files. Откройте файл вручную в ImgBurn → «Write image file to disc».".to_string())?;
     let speed = if media_type == DiscMediaType::CdR { "8x" } else { "4x" };
-    Command::new(exe).args(["/MODE", "WRITE", "/SRC"]).arg(image_path).args(["/SPEED", speed]).spawn()
+    Command::new(&exe)
+        .args(["/MODE", "WRITE", "/SRC"])
+        .arg(image_path)
+        .args(["/SPEED", speed, "/VERIFY", "NO"])
+        .spawn()
         .map_err(|e| format!("Не удалось запустить ImgBurn: {e}"))?;
-    Ok(format!("ImgBurn запущен ({speed}) с образом {}", image_path.display()))
+    Ok(format!("ImgBurn запущен ({speed}, без верификации) с образом {}", image_path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::{build_dvd_payload_bit_offsets, SpiralGeometry};
-    use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
+    use crate::models::{builtin_presets, RenderSettings};
     #[test]
     fn test_ecma267_scrambler_vectors() {
         let sc = DvdScrambler::new();
@@ -231,6 +288,11 @@ mod tests {
         let offs = build_dvd_payload_bit_offsets();
         assert_eq!(offs[0], 232);
         assert_eq!(offs[2047], 35480);
+    }
+    #[test]
+    fn test_dvd_dsv_bytes_in_selectable_range() {
+        assert!(DVD_DSV_CLUSTERED_BYTE <= 87);
+        assert!(DVD_DSV_DISPERSED_BYTE <= 87);
     }
     #[test]
     fn test_akita_preset_geometry() {
@@ -250,6 +312,7 @@ mod tests {
         let mut seen = vec![[0u8; 24]; 120];
         for f in 0..120 { comp.process_frame(&[(f as u8).wrapping_add(1); 24], &mut out); seen[f] = out; }
         assert_eq!(seen[0][23], 1);
-        assert_eq!(seen[105][0], 1);
+        assert_eq!(seen[107][0], 1);
+        assert_eq!(seen[102][1], 1);
     }
 }

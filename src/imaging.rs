@@ -141,15 +141,15 @@ impl DiscMaskLut {
 
 pub fn build_fast_gray_grid(layers: &[ImageLayer], grid_size: usize, s: &RenderSettings) -> Vec<u8> {
     if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
-    let gray = composite_layers_grayscale(layers, grid_size, s);
+    let (gray, _mask) = composite_layers_grayscale(layers, grid_size, s, false);
     gray.into_iter().map(|v| v.clamp(0.0, 255.0) as u8).collect()
 }
 
 pub fn build_tone_grid(layers: &[ImageLayer], grid_size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Vec<u8> {
     if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
-    let gray = composite_layers_grayscale(layers, grid_size, s);
+    let (gray, mask) = composite_layers_grayscale(layers, grid_size, s, true);
     let levels = if media_type == DiscMediaType::CdR && s.cd_four_level { 4 } else { 2 };
-    quantize_and_dither(&gray, grid_size, s.dithering, levels)
+    quantize_and_dither(&gray, &mask, grid_size, s.dithering, levels)
 }
 
 pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
@@ -180,47 +180,134 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
     grid
 }
 
-fn composite_layers_grayscale(layers: &[ImageLayer], size: usize, s: &RenderSettings) -> Vec<f32> {
-    let mut comp = vec![0.0f32; size * size];
-    if layers.is_empty() { return comp; }
+/// Bilinear RGBA-to-luminance+alpha sampler with bounds clamping to eliminate nearest-neighbor aliasing.
+#[inline]
+fn sample_bilinear(src: &SourcePhoto, fx: f32, fy: f32) -> (f32, f32) {
+    let sw = src.width as isize;
+    let sh = src.height as isize;
+    if fx < -0.5 || fy < -0.5 || fx > (sw as f32) - 0.5 || fy > (sh as f32) - 0.5 {
+        return (0.0, 0.0);
+    }
+    let cx = fx.clamp(0.0, (sw - 1) as f32);
+    let cy = fy.clamp(0.0, (sh - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(src.width - 1);
+    let y1 = (y0 + 1).min(src.height - 1);
+    let tx = cx - (x0 as f32);
+    let ty = cy - (y0 as f32);
 
+    let px = |x: usize, y: usize| -> (f32, f32) {
+        let idx = (y * src.width + x) * 4;
+        let a = src.rgba[idx + 3] as f32 * (1.0 / 255.0);
+        let lum = (0.2126 * src.rgba[idx] as f32
+            + 0.7152 * src.rgba[idx + 1] as f32
+            + 0.0722 * src.rgba[idx + 2] as f32)
+            * (1.0 / 255.0);
+        (lum * a, a)
+    };
+
+    let (l00, a00) = px(x0, y0);
+    let (l10, a10) = px(x1, y0);
+    let (l01, a01) = px(x0, y1);
+    let (l11, a11) = px(x1, y1);
+
+    let l0 = l00 + tx * (l10 - l00);
+    let l1 = l01 + tx * (l11 - l01);
+    let a0 = a00 + tx * (a10 - a00);
+    let a1 = a01 + tx * (a11 - a01);
+    let a = a0 + ty * (a1 - a0);
+    let premul_l = l0 + ty * (l1 - l0);
+    if a > 1e-4 {
+        (premul_l / a, a)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn composite_layers_grayscale(layers: &[ImageLayer], size: usize, s: &RenderSettings, high_quality: bool) -> (Vec<f32>, Vec<u8>) {
+    let mut comp = vec![0.0f32; size * size];
+    let mut mask = vec![0u8; size * size];
     let half = (size as f32) * 0.5;
     let r_in_sq = ((s.inner_radius_mm / s.outer_radius_mm) as f32).powi(2);
 
-    for layer in layers {
-        if !layer.visible || layer.opacity <= 0.001 { continue; }
-        let src = &layer.photo;
-        let sw = src.width as isize;
-        let sh = src.height as isize;
-        let inv_scale = ((src.width.min(src.height) as f32) / (size as f32)) / layer.scale.max(0.05);
-        let rad = -layer.rotation_deg.to_radians();
-        let (cos_a, sin_a) = (rad.cos() * inv_scale, rad.sin() * inv_scale);
-        let (off_x, off_y) = (layer.offset_x * half, layer.offset_y * half);
-        let half_sw = (src.width as f32) * 0.5;
-        let half_sh = (src.height as f32) * 0.5;
-        let mirror = layer.mirror_horizontal;
-        let layer_op = layer.opacity;
+    for y in 0..size {
+        let ny = (y as f32 - half) / half;
+        let ny_sq = ny * ny;
+        let row_off = y * size;
+        for x in 0..size {
+            let nx = (x as f32 - half) / half;
+            let r_sq = nx * nx + ny_sq;
+            if r_sq >= r_in_sq && r_sq <= 1.0 {
+                mask[row_off + x] = 1;
+            }
+        }
+    }
 
-        for y in 0..size {
-            let ny = (y as f32 - half) / half;
-            let ny_sq = ny * ny;
-            let dy = (y as f32 - half) - off_y;
-            let row_off = y * size;
-            for x in 0..size {
-                let nx = (x as f32 - half) / half;
-                let r_sq = nx * nx + ny_sq;
-                if r_sq < r_in_sq || r_sq > 1.0 { continue; }
-                let mut dx = (x as f32 - half) - off_x;
-                if mirror { dx = -dx; }
-                let ix = (dx * cos_a - dy * sin_a + half_sw).floor() as isize;
-                let iy = (dx * sin_a + dy * cos_a + half_sh).floor() as isize;
-                if ix < 0 || ix >= sw || iy < 0 || iy >= sh { continue; }
-                let idx = ((iy as usize) * src.width + (ix as usize)) * 4;
-                let alpha = (src.rgba[idx + 3] as f32 / 255.0) * layer_op;
-                if alpha <= 0.001 { continue; }
-                let lum = (0.2126 * src.rgba[idx] as f32 + 0.7152 * src.rgba[idx + 1] as f32 + 0.0722 * src.rgba[idx + 2] as f32) / 255.0;
-                let dst = &mut comp[row_off + x];
-                *dst = lum * alpha + (*dst) * (1.0 - alpha);
+    if !layers.is_empty() {
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.001 { continue; }
+            let src = &layer.photo;
+            if src.width == 0 || src.height == 0 { continue; }
+            let inv_scale = ((src.width.min(src.height) as f32) / (size as f32)) / layer.scale.max(0.05);
+            let rad = -layer.rotation_deg.to_radians();
+            let (cos_a, sin_a) = (rad.cos() * inv_scale, rad.sin() * inv_scale);
+            let (off_x, off_y) = (layer.offset_x * half, layer.offset_y * half);
+            let half_sw = (src.width as f32) * 0.5 - 0.5;
+            let half_sh = (src.height as f32) * 0.5 - 0.5;
+            let mirror = layer.mirror_horizontal;
+            let layer_op = layer.opacity;
+            let use_ss = high_quality && inv_scale > 1.5;
+
+            for y in 0..size {
+                let dy = (y as f32 - half) - off_y;
+                let row_off = y * size;
+                for x in 0..size {
+                    if mask[row_off + x] == 0 { continue; }
+                    let mut dx = (x as f32 - half) - off_x;
+                    if mirror { dx = -dx; }
+
+                    let (lum, alpha_raw) = if use_ss {
+                        // 2x2 supersampled bilinear filter for moire-free downscaling
+                        let mut acc_l = 0.0f32;
+                        let mut acc_a = 0.0f32;
+                        for &oy in &[-0.25f32, 0.25] {
+                            let sy = dy + oy;
+                            for &ox in &[-0.25f32, 0.25] {
+                                let sx = dx + ox;
+                                let fx = sx * cos_a - sy * sin_a + half_sw;
+                                let fy = sx * sin_a + sy * cos_a + half_sh;
+                                let (l, a) = sample_bilinear(src, fx, fy);
+                                acc_l += l * a;
+                                acc_a += a;
+                            }
+                        }
+                        if acc_a > 1e-4 { (acc_l / acc_a, acc_a * 0.25) } else { (0.0, 0.0) }
+                    } else if high_quality {
+                        let fx = dx * cos_a - dy * sin_a + half_sw;
+                        let fy = dx * sin_a + dy * cos_a + half_sh;
+                        sample_bilinear(src, fx, fy)
+                    } else {
+                        let ix = (dx * cos_a - dy * sin_a + half_sw).round() as isize;
+                        let iy = (dx * sin_a + dy * cos_a + half_sh).round() as isize;
+                        if ix < 0 || ix >= src.width as isize || iy < 0 || iy >= src.height as isize {
+                            (0.0, 0.0)
+                        } else {
+                            let idx = ((iy as usize) * src.width + (ix as usize)) * 4;
+                            let a = src.rgba[idx + 3] as f32 * (1.0 / 255.0);
+                            let l = (0.2126 * src.rgba[idx] as f32
+                                + 0.7152 * src.rgba[idx + 1] as f32
+                                + 0.0722 * src.rgba[idx + 2] as f32)
+                                * (1.0 / 255.0);
+                            (l, a)
+                        }
+                    };
+
+                    let alpha = alpha_raw * layer_op;
+                    if alpha <= 0.001 { continue; }
+                    let dst = &mut comp[row_off + x];
+                    *dst = lum * alpha + (*dst) * (1.0 - alpha);
+                }
             }
         }
     }
@@ -229,12 +316,16 @@ fn composite_layers_grayscale(layers: &[ImageLayer], size: usize, s: &RenderSett
     let contrast = ((100.0 + s.contrast) / 100.0).powi(2);
     let inv_gamma = 1.0 / s.gamma.clamp(0.2, 4.0);
     let invert = s.invert;
-    for v in &mut comp {
+    for (v, &m) in comp.iter_mut().zip(mask.iter()) {
+        if m == 0 {
+            *v = 0.0;
+            continue;
+        }
         let mut lum = ((*v - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0).powf(inv_gamma);
         if invert { lum = 1.0 - lum; }
         *v = lum * 255.0;
     }
-    comp
+    (comp, mask)
 }
 
 #[inline]
@@ -242,21 +333,44 @@ fn quantize_val(v: f32, step: f32) -> u8 {
     ((v.clamp(0.0, 255.0) / step).round() * step).clamp(0.0, 255.0) as u8
 }
 
-fn quantize_and_dither(gray: &[f32], size: usize, mode: DitheringMode, levels: usize) -> Vec<u8> {
+fn quantize_and_dither(gray: &[f32], mask: &[u8], size: usize, mode: DitheringMode, levels: usize) -> Vec<u8> {
     let mut out = vec![0u8; size * size];
     let step = 255.0 / ((levels - 1) as f32);
     match mode {
-        DitheringMode::Threshold => { for (d, &v) in out.iter_mut().zip(gray.iter()) { *d = quantize_val(v, step); } return out; }
+        DitheringMode::Threshold => {
+            for i in 0..out.len() {
+                if mask[i] != 0 {
+                    out[i] = quantize_val(gray[i], step);
+                }
+            }
+            return out;
+        }
         DitheringMode::Bayer4x4 => {
-            for y in 0..size { for x in 0..size { out[y * size + x] = quantize_val(gray[y * size + x] + ((BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5) * step, step); } }
+            for y in 0..size {
+                for x in 0..size {
+                    let i = y * size + x;
+                    if mask[i] != 0 {
+                        out[i] = quantize_val(gray[i] + ((BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5) * step, step);
+                    }
+                }
+            }
             return out;
         }
         DitheringMode::FloydSteinberg | DitheringMode::Atkinson => {}
     }
+
     let mut buf = gray.to_vec();
     let atkinson = mode == DitheringMode::Atkinson;
     let sz = size as isize;
-    let add = |b: &mut [f32], x: isize, y: isize, d: f32| { if x >= 0 && x < sz && y >= 0 && y < sz { b[(y as usize) * size + (x as usize)] += d; } };
+    let add = |b: &mut [f32], x: isize, y: isize, d: f32| {
+        if x >= 0 && x < sz && y >= 0 && y < sz {
+            let idx = (y as usize) * size + (x as usize);
+            if mask[idx] != 0 {
+                b[idx] += d;
+            }
+        }
+    };
+
     for y in 0..size {
         let rev = (y & 1) == 1;
         let dx: isize = if rev { -1 } else { 1 };
@@ -264,21 +378,26 @@ fn quantize_and_dither(gray: &[f32], size: usize, mode: DitheringMode, levels: u
         let end: isize = if rev { -1 } else { sz };
         while x != end {
             let idx = y * size + (x as usize);
-            let old = buf[idx].clamp(0.0, 255.0);
-            let q = quantize_val(old, step);
-            out[idx] = q;
-            let err = old - (q as f32);
-            let yi = y as isize;
-            if atkinson {
-                let e = err * (1.0 / 8.0);
-                add(&mut buf, x + dx, yi, e); add(&mut buf, x + 2 * dx, yi, e);
-                add(&mut buf, x - dx, yi + 1, e); add(&mut buf, x, yi + 1, e);
-                add(&mut buf, x + dx, yi + 1, e); add(&mut buf, x, yi + 2, e);
-            } else {
-                add(&mut buf, x + dx, yi, err * (7.0 / 16.0));
-                add(&mut buf, x - dx, yi + 1, err * (3.0 / 16.0));
-                add(&mut buf, x, yi + 1, err * (5.0 / 16.0));
-                add(&mut buf, x + dx, yi + 1, err * (1.0 / 16.0));
+            if mask[idx] != 0 {
+                let old = buf[idx].clamp(0.0, 255.0);
+                let q = quantize_val(old, step);
+                out[idx] = q;
+                let err = old - (q as f32);
+                let yi = y as isize;
+                if atkinson {
+                    let e = err * (1.0 / 8.0);
+                    add(&mut buf, x + dx, yi, e);
+                    add(&mut buf, x + 2 * dx, yi, e);
+                    add(&mut buf, x - dx, yi + 1, e);
+                    add(&mut buf, x, yi + 1, e);
+                    add(&mut buf, x + dx, yi + 1, e);
+                    add(&mut buf, x, yi + 2, e);
+                } else {
+                    add(&mut buf, x + dx, yi, err * (7.0 / 16.0));
+                    add(&mut buf, x - dx, yi + 1, err * (3.0 / 16.0));
+                    add(&mut buf, x, yi + 1, err * (5.0 / 16.0));
+                    add(&mut buf, x + dx, yi + 1, err * (1.0 / 16.0));
+                }
             }
             x += dx;
         }
