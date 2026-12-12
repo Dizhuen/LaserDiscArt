@@ -1,6 +1,7 @@
 use crate::calibration::{
     detect_optical_drives, load_saved_calibration, run_auto_calibration, save_calibration_file,
 };
+use crate::calibration_studio::CalibrationStudioState;
 use crate::encoding::{generate_cd_bin_cue, generate_dvd_iso, launch_imgburn, merge_android_parts};
 use crate::geometry::SpiralGeometry;
 use crate::imaging::{build_fast_gray_grid, build_tone_grid, DiscMaskLut, ImageLayer, SourcePhoto};
@@ -56,6 +57,7 @@ pub struct LaserDiscApp {
     selected_drive: usize,
     calibration_job: Option<CalibrationJob>,
     last_cal_summary: Option<String>,
+    cal_studio: CalibrationStudioState,
 
     status_text: String,
     last_generated_path: Option<PathBuf>,
@@ -83,6 +85,7 @@ impl LaserDiscApp {
             settings.pitch_linear = saved.pitch_linear;
             settings.pitch_quadratic = saved.pitch_quadratic;
             settings.pitch_cubic = saved.pitch_cubic;
+            settings.phase_corr_knots = saved.phase_corr_knots.clone();
             let summary = format!(
                 "Загружена калибровка: r_in={:.5} мм, r_out={:.5} мм, шаг={:.5} мкм (RMS {:.2}°)",
                 saved.inner_radius_mm, saved.outer_radius_mm, saved.pitch_um, saved.residual_rms_deg
@@ -110,6 +113,7 @@ impl LaserDiscApp {
             selected_drive: 0,
             calibration_job: None,
             last_cal_summary,
+            cal_studio: CalibrationStudioState::default(),
             status_text,
             last_generated_path: None,
             export_job: None,
@@ -215,7 +219,7 @@ impl LaserDiscApp {
         let (p_arc, c_arc, r_arc) = (Arc::clone(&progress), Arc::clone(&cancel_flag), Arc::clone(&result));
         let fallback_sectors = self.settings.total_sectors;
 
-        self.status_text = format!("RTK-автокалибровка диска в приводе {drive}...");
+        self.status_text = format!("RTK-Этап 1: Автокалибровка по приводу (SCSI RTK) {drive}...");
         self.calibration_job = Some(CalibrationJob { progress, cancel_flag, result });
 
         thread::spawn(move || {
@@ -350,6 +354,7 @@ impl eframe::App for LaserDiscApp {
                     self.settings.pitch_linear = cal.pitch_linear;
                     self.settings.pitch_quadratic = cal.pitch_quadratic;
                     self.settings.pitch_cubic = cal.pitch_cubic;
+                    self.settings.phase_corr_knots = cal.phase_corr_knots.clone();
                     let _ = save_calibration_file(&cal);
                     let summary = format!(
                         "Калибровка применена ({}, {:.0} об/мин, {} точек): r_in={:.5} мм, r_out={:.5} мм, шаг={:.5} мкм, RMS={:.2}°",
@@ -385,9 +390,9 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v4.0 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v5.0 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
-                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK v3.0 • Ultra-HD 4096px + 21 эффект • {mode_tag}")).small().weak());
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • Многоступенчатая калибровка v5.0 • Ultra-HD 4096px + 21 эффект • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };
@@ -469,8 +474,12 @@ impl eframe::App for LaserDiscApp {
                         }
                     });
                     ui.add_space(4.0);
-                    if ui.add_enabled(!is_busy && is_dvd, egui::Button::new(egui::RichText::new("Автокалибровка диска в приводе").strong()).min_size(egui::vec2(300.0, 30.0))).clicked() {
+                    if ui.add_enabled(!is_busy && is_dvd, egui::Button::new(egui::RichText::new("Этап 1: Автокалибровка по приводу (SCSI RTK)").strong()).min_size(egui::vec2(300.0, 30.0))).clicked() {
                         self.start_auto_calibration();
+                    }
+                    ui.add_space(4.0);
+                    if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("Студия калибровки v5.0 (Веер / Вид / Фото / Сплайн)").strong().color(egui::Color32::from_rgb(120, 225, 255))).min_size(egui::vec2(300.0, 32.0))).clicked() {
+                        self.cal_studio.open = true;
                     }
                     if let Some(ref summary) = self.last_cal_summary {
                         ui.add_space(3.0);
@@ -749,6 +758,14 @@ impl eframe::App for LaserDiscApp {
             });
         });
 
+        let (studio_changed, studio_msg) = self.cal_studio.show(ctx, media, &mut self.settings);
+        if studio_changed {
+            self.mark_dirty();
+        }
+        if let Some(msg) = studio_msg {
+            self.last_cal_summary = Some(msg.clone());
+            self.status_text = msg;
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let side = avail.x.min(avail.y).max(200.0);
