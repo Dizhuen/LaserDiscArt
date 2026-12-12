@@ -14,6 +14,8 @@ pub mod platform {
     const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
     const SCSI_IOCTL_DATA_IN: u8 = 1;
     const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
+    const THREAD_PRIORITY_NORMAL: i32 = 0;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
     #[repr(C)]
     struct ScsiPassThroughDirect {
@@ -63,6 +65,29 @@ pub mod platform {
         ) -> i32;
         fn CloseHandle(hObject: Handle) -> i32;
         fn GetLastError() -> u32;
+        fn GetCurrentThread() -> Handle;
+        fn SetThreadPriority(hThread: Handle, nPriority: i32) -> i32;
+    }
+
+    pub struct HighPriorityGuard;
+
+    impl HighPriorityGuard {
+        pub fn enter() -> Self {
+            unsafe {
+                let h = GetCurrentThread();
+                let _ = SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+            }
+            Self
+        }
+    }
+
+    impl Drop for HighPriorityGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let h = GetCurrentThread();
+                let _ = SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
+            }
+        }
     }
 
     pub fn list_optical_drives() -> Vec<String> {
