@@ -6,7 +6,7 @@ use crate::geometry::SpiralGeometry;
 use crate::imaging::{build_fast_gray_grid, build_tone_grid, DiscMaskLut, ImageLayer, SourcePhoto};
 use crate::models::{
     builtin_presets, CalibrationProgress, CalibrationResult, DiscPreset, DitheringMode, DvdDsvMode,
-    PreviewMode, RenderSettings,
+    ImageEffects, PreviewMode, RenderSettings,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 const FAST_PREVIEW_SIZE: usize = 320;
 const HQ_PREVIEW_SIZE: usize = 540;
-const EXPORT_SIZE: usize = 2048;
+#[allow(dead_code)]
+const EXPORT_SIZE: usize = 4096;
 const HQ_DEBOUNCE_MS: u64 = 280;
 
 struct ExportJob {
@@ -253,16 +254,18 @@ impl LaserDiscApp {
         let layers_clone = self.layers.clone();
         let settings_clone = self.settings.clone();
         let path_clone = out_path.clone();
+        let exp_sz = self.settings.export_resolution.clamp(1024, 4096);
 
-        self.status_text = "Композиция слоёв 2048×2048 и многопоточная генерация образа (Rayon)...".to_string();
+        self.status_text = format!("Композиция слоёв {exp_sz}×{exp_sz} и многопоточная генерация образа (Rayon)...");
         self.export_job = Some(ExportJob { progress_num, progress_den, cancel_flag, result });
 
         thread::spawn(move || {
-            let tone = build_tone_grid(&layers_clone, EXPORT_SIZE, media, &settings_clone);
+            let exp_sz = settings_clone.export_resolution.clamp(1024, 4096);
+            let tone = build_tone_grid(&layers_clone, exp_sz, media, &settings_clone);
             let outcome = if is_dvd {
-                generate_dvd_iso(&path_clone, &tone, EXPORT_SIZE, media, &settings_clone, &p_num, &p_den, &c_flag)
+                generate_dvd_iso(&path_clone, &tone, exp_sz, media, &settings_clone, &p_num, &p_den, &c_flag)
             } else {
-                generate_cd_bin_cue(&path_clone, &tone, EXPORT_SIZE, &settings_clone, &p_num, &p_den, &c_flag)
+                generate_cd_bin_cue(&path_clone, &tone, exp_sz, &settings_clone, &p_num, &p_den, &c_flag)
             };
             if let Ok(mut guard) = res_arc.lock() {
                 *guard = Some(outcome.map(|()| path_clone));
@@ -350,9 +353,9 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v3.0 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v4.0 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
-                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK-автокалибровка v3.0 • {mode_tag}")).small().weak());
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK v3.0 • Ultra-HD 4096px + 21 эффект • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };
@@ -572,16 +575,28 @@ impl eframe::App for LaserDiscApp {
                 }
 
                 ui.add_space(8.0);
-                ui.strong("5. Общий тон и дизеринг");
+                ui.strong("5. Дизеринг (10 алгоритмов) и тон");
                 egui::ComboBox::from_id_salt("dither_combo").width(325.0).selected_text(match self.settings.dithering {
-                    DitheringMode::FloydSteinberg => "Floyd-Steinberg (для фото)",
-                    DitheringMode::Atkinson => "Atkinson (чёткие детали)",
-                    DitheringMode::Bayer4x4 => "Bayer 4×4 (регулярный растр)",
+                    DitheringMode::Atkinson => "Atkinson (чёткие детали, реком.)",
+                    DitheringMode::Stucki => "Stucki (гладкие фотоградиенты)",
+                    DitheringMode::JarvisJudiceNinke => "Jarvis-Judice-Ninke (мягкий диффуз)",
+                    DitheringMode::FloydSteinberg => "Floyd-Steinberg (классика для фото)",
+                    DitheringMode::Sierra => "Sierra (сбалансированный)",
+                    DitheringMode::Burkes => "Burkes (быстрый градиент)",
+                    DitheringMode::BlueNoise => "Blue Noise (без артефактов)",
+                    DitheringMode::Bayer8x8 => "Bayer 8×8 (упорядоченный растр)",
+                    DitheringMode::Bayer4x4 => "Bayer 4×4 (крупный растр)",
                     DitheringMode::Threshold => "Бинарный порог (логотипы)",
                 }).show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::FloydSteinberg, "Floyd-Steinberg (для фото)").changed();
-                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Atkinson, "Atkinson (чёткие детали)").changed();
-                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Bayer4x4, "Bayer 4×4 (регулярный растр)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Atkinson, "Atkinson (чёткие детали, реком.)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Stucki, "Stucki (гладкие фотоградиенты)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::JarvisJudiceNinke, "Jarvis-Judice-Ninke (мягкий диффуз)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::FloydSteinberg, "Floyd-Steinberg (классика для фото)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Sierra, "Sierra (сбалансированный)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Burkes, "Burkes (быстрый градиент)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::BlueNoise, "Blue Noise (без артефактов)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Bayer8x8, "Bayer 8×8 (упорядоченный растр)").changed();
+                    changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Bayer4x4, "Bayer 4×4 (крупный растр)").changed();
                     changed |= ui.selectable_value(&mut self.settings.dithering, DitheringMode::Threshold, "Бинарный порог (логотипы)").changed();
                 });
                 changed |= ui.add(egui::Slider::new(&mut self.settings.brightness, -80.0..=80.0).text("Яркость")).changed();
@@ -591,10 +606,82 @@ impl eframe::App for LaserDiscApp {
                 if !is_dvd { changed |= ui.checkbox(&mut self.settings.cd_four_level, "CD-R: 4 градации (0x0D/10/63/AA)").changed(); }
 
                 ui.add_space(8.0);
-                ui.strong("6. Экспорт образа для ImgBurn");
+                ui.strong("6. Эффекты и оптический мастеринг (21 эффект)");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Макс. DVD+RW").clicked() {
+                        self.settings.effects = ImageEffects::preset_dvd_photo_master();
+                        changed = true;
+                    }
+                    if ui.small_button("Аниме/Аутлайн").clicked() {
+                        self.settings.effects = ImageEffects::preset_anime_outline();
+                        changed = true;
+                    }
+                    if ui.small_button("Гравюра DoG").clicked() {
+                        self.settings.effects = ImageEffects::preset_engraving_sketch();
+                        changed = true;
+                    }
+                    if ui.small_button("Сброс").clicked() {
+                        self.settings.effects = ImageEffects::default();
+                        changed = true;
+                    }
+                });
+
+                egui::CollapsingHeader::new("Оптический мастеринг (6)").default_open(true).show(ui, |ui| {
+                    let fx = &mut self.settings.effects;
+                    changed |= ui.checkbox(&mut fx.auto_levels, "Авто-уровни (Auto-Levels)").changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.clahe_strength, 0.0..=1.0).text("CLAHE")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.unsharp_amount, 0.0..=2.5).text("Резкость (Unsharp)")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.clarity_amount, -1.0..=1.5).text("Чёткость (Clarity)")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.dot_gain_comp, -0.4..=0.5).text("Растискивание")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.s_curve_strength, 0.0..=1.0).text("S-кривая")).changed();
+                });
+
+                egui::CollapsingHeader::new("Аутлайны и контуры (4)").default_open(true).show(ui, |ui| {
+                    let fx = &mut self.settings.effects;
+                    changed |= ui.add(egui::Slider::new(&mut fx.silhouette_outline_px, 0.0..=12.0).text("Силуэт (пкс)")).changed();
+                    changed |= ui.checkbox(&mut fx.silhouette_outline_light, "Светлый контур силуэта").changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.detail_outline_strength, 0.0..=1.5).text("Обводка деталей")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.detail_outline_threshold, 0.02..=0.45).text("Порог деталей")).changed();
+                    changed |= ui.checkbox(&mut fx.detail_outline_only, "Только контуры деталей").changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.dog_ink_strength, 0.0..=1.0).text("Тушь (DoG Ink)")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.edge_glow_strength, 0.0..=1.0).text("Свечение краёв")).changed();
+                });
+
+                egui::CollapsingHeader::new("Сглаживание и шумоподавление (3)").show(ui, |ui| {
+                    let fx = &mut self.settings.effects;
+                    changed |= ui.add(egui::Slider::new(&mut fx.bilateral_smooth, 0.0..=1.0).text("Билатеральное")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.gaussian_blur, 0.0..=6.0).text("Размытие Гаусса")).changed();
+                    changed |= ui.checkbox(&mut fx.median_denoise, "Медианный фильтр 3×3").changed();
+                });
+
+                egui::CollapsingHeader::new("Художественные и растровые (8)").show(ui, |ui| {
+                    let fx = &mut self.settings.effects;
+                    changed |= ui.add(egui::Slider::new(&mut fx.posterize_levels, 0..=8).text("Постеризация")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.emboss_strength, 0.0..=1.0).text("Тиснение (Emboss)")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.engraving_strength, 0.0..=1.0).text("Гравюра")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.concentric_halftone, 0.0..=1.0).text("Концентр. растр")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.pop_art_dots, 0.0..=1.0).text("Поп-арт точки")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.solarize_threshold, 0.0..=0.95).text("Соляризация")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.ring_vignette, -1.0..=1.0).text("Кольц. виньетка")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut fx.morphology_delta, -2..=2).text("Морфология")).changed();
+                });
+
+                ui.add_space(8.0);
+                ui.strong("7. Экспорт образа для ImgBurn");
+                egui::ComboBox::from_id_salt("export_res_combo")
+                    .width(325.0)
+                    .selected_text(if self.settings.export_resolution >= 4096 {
+                        "4096×4096 Ultra-HD (28 мкм/пкс)"
+                    } else {
+                        "2048×2048 Стандарт (57 мкм/пкс)"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.export_resolution, 4096, "4096×4096 Ultra-HD (28 мкм/пкс)");
+                        ui.selectable_value(&mut self.settings.export_resolution, 2048, "2048×2048 Стандарт (57 мкм/пкс)");
+                    });
                 changed |= ui.add(egui::Slider::new(&mut self.settings.coverage_percent, 15.0..=100.0).text("Охват диска (%)")).changed();
                 if is_dvd {
-                          egui::ComboBox::from_id_salt("dsv_combo")
+                    egui::ComboBox::from_id_salt("dsv_combo")
                         .width(325.0)
                         .selected_text(match self.settings.dvd_dsv_mode {
                             DvdDsvMode::WriteSafeL1 => "DVD DSV: WriteSafe 1 (баланс для DVD+RW)",
