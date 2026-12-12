@@ -294,26 +294,102 @@ fn tukey_circular_mean(phis: &[f64]) -> Option<(f64, f64)> {
 /// `T_i = (A_{i+1} - A_i) / round((A_{i+1} - A_i) / T_approx)`, rejects cycles with
 /// OS preemption spikes or RPM glitches, and extracts exact linear-interpolated phase.
 /// Cancels thermal RPM drift and servo wobble to second order with zero one-sided bias!
+fn extract_burst_phase_quad_clock(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
+    let n = ta.len();
+    if n < 6 || tb.len() < 5 || !(0.004..=0.15).contains(&t_approx) { return None; }
+    let t0 = ta[0];
+    let t_arr: Vec<f64> = ta.iter().map(|&t| t - t0).collect();
+    let mut step_ests = Vec::with_capacity(n);
+    for w in t_arr.windows(2) {
+        let dt = w[1] - w[0];
+        let dk = (dt / t_approx).round().max(1.0);
+        let te = dt / dk;
+        if (te - t_approx).abs() / t_approx < 0.06 { step_ests.push(te); }
+    }
+    let t_init = if step_ests.len() >= 4 { percentile(&step_ests, 50.0) } else { t_approx };
+    let mut k_arr = vec![0.0_f64; n];
+    for i in 1..n {
+        let dk = ((t_arr[i] - t_arr[i - 1]) / t_init).round().max(1.0);
+        k_arr[i] = k_arr[i - 1] + dk;
+    }
+    let mut c0 = 0.0_f64;
+    let mut t_lin = t_init;
+    let mut t_quad = 0.0_f64;
+    let mut w = vec![1.0_f64; n];
+    for _ in 0..6 {
+        let mut h = [[0.0_f64; 5]; 5];
+        let mut b = [0.0_f64; 5];
+        for i in 0..n {
+            let wi = w[i];
+            if wi <= 0.0 { continue; }
+            let k = k_arr[i];
+            let row = [1.0, k, k * k];
+            for r in 0..3 {
+                b[r] += wi * row[r] * t_arr[i];
+                for c in r..3 { h[r][c] += wi * row[r] * row[c]; }
+            }
+        }
+        for r in 0..3 { for c in 0..r { h[r][c] = h[c][r]; } }
+        h[2][2] += 1e-12;
+        let sol = solve_linear_small(h, b, 3)?;
+        c0 = sol[0]; t_lin = sol[1]; t_quad = sol[2];
+        if !(0.004..=0.15).contains(&t_lin) || (t_lin - t_init).abs() / t_init > 0.05 || t_quad.abs() > 1e-4 * t_lin { return None; }
+        let mut res = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut kf = k_arr[i];
+            for _ in 0..2 {
+                let f = c0 + t_lin * kf + t_quad * kf * kf - t_arr[i];
+                let df = (t_lin + 2.0 * t_quad * kf).max(1e-4);
+                kf -= f / df;
+            }
+            k_arr[i] = kf.round();
+            res.push(t_arr[i] - (c0 + t_lin * k_arr[i] + t_quad * k_arr[i] * k_arr[i]));
+        }
+        let q20 = percentile(&res, 20.0);
+        let abs_s: Vec<f64> = res.iter().map(|&r| (r - q20).abs()).collect();
+        let scale = (1.4826 * percentile(&abs_s, 50.0)).max(0.00012);
+        let mut active = 0usize;
+        for i in 0..n {
+            let sh = res[i] - q20;
+            let wi = if sh.abs() > 0.14 * t_lin { 0.0 } else if sh <= scale { 1.0 } else { let ratio = scale / sh; ratio * ratio };
+            w[i] = wi;
+            if wi > 0.05 { active += 1; }
+        }
+        if active < 5 { return None; }
+    }
+    let mut clock_res: Vec<f64> = (0..n).filter(|&i| w[i] > 0.1).map(|i| (t_arr[i] - (c0 + t_lin * k_arr[i] + t_quad * k_arr[i] * k_arr[i])).abs()).collect();
+    if clock_res.len() < 5 { return None; }
+    clock_res.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if percentile_sorted(&clock_res, 50.0) > 0.025 * t_lin { return None; }
+    let mut phis = Vec::with_capacity(tb.len());
+    for &t_b in tb {
+        let dt = t_b - t0;
+        let mut kb = (dt - c0) / t_lin;
+        for _ in 0..3 {
+            let f = c0 + t_lin * kb + t_quad * kb * kb - dt;
+            let df = (t_lin + 2.0 * t_quad * kb).max(1e-4);
+            kb -= f / df;
+        }
+        phis.push(TWO_PI * kb.rem_euclid(1.0));
+    }
+    let (mu, se) = tukey_circular_mean(&phis)?;
+    let k_end = *k_arr.last().unwrap_or(&0.0);
+    Some((mu, se, (t_lin + 2.0 * t_quad * k_end).clamp(0.004, 0.15)))
+}
+
 pub fn extract_burst_phase(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
     let m = tb.len().min(ta.len().saturating_sub(1));
-    if m < 4 || !(0.004..=0.15).contains(&t_approx) {
-        return None;
-    }
-
+    if m < 4 || !(0.004..=0.15).contains(&t_approx) { return None; }
+    let quad_est = extract_burst_phase_quad_clock(ta, tb, t_approx);
     let mut local_ts = Vec::with_capacity(m);
     for i in 0..m {
         let dt_aa = ta[i + 1] - ta[i];
-        if dt_aa <= 0.003 {
-            continue;
-        }
+        if dt_aa <= 0.003 { continue; }
         let ki = (dt_aa / t_approx).round().max(1.0);
         let ti = dt_aa / ki;
-        if (ti - t_approx).abs() / t_approx < 0.06 {
-            local_ts.push((i, ti));
-        }
+        if (ti - t_approx).abs() / t_approx < 0.06 { local_ts.push((i, ti)); }
     }
-
-    if local_ts.len() >= 4 {
+    let bracket_est = if local_ts.len() >= 4 {
         let t_vals: Vec<f64> = local_ts.iter().map(|x| x.1).collect();
         let t_med = percentile(&t_vals, 50.0);
         let abs_dt: Vec<f64> = t_vals.iter().map(|&t| (t - t_med).abs()).collect();
@@ -323,27 +399,31 @@ pub fn extract_burst_phase(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64
         let mut clean_ts = Vec::with_capacity(local_ts.len());
         for &(i, ti) in &local_ts {
             if (ti - t_med).abs() <= t_gate {
-                let phi = TWO_PI * ((tb[i] - ta[i]) / ti).rem_euclid(1.0);
-                phis.push(phi);
+                phis.push(TWO_PI * ((tb[i] - ta[i]) / ti).rem_euclid(1.0));
                 clean_ts.push(ti);
             }
         }
-        if let Some((mu, se)) = tukey_circular_mean(&phis) {
-            let t_clean = percentile(&clean_ts, 50.0);
-            return Some((mu, se, t_clean));
+        tukey_circular_mean(&phis).map(|(mu, se)| (mu, se, percentile(&clean_ts, 50.0)))
+    } else { None };
+    match (quad_est, bracket_est) {
+        (Some(q), Some(b)) => if wrap_pi(q.0 - b.0).abs().to_degrees() < 20.0 && q.1 <= b.1 * 1.15 { Some(q) } else if b.1 < q.1 { Some(b) } else { Some(q) },
+        (Some(q), None) => Some(q),
+        (None, Some(b)) => Some(b),
+        (None, None) => {
+            let (c0, t_fit, spread_ratio) = fit_spindle_clock_envelope(ta, t_approx)?;
+            if spread_ratio > 0.12 { return None; }
+            let phis: Vec<f64> = tb.iter().map(|&t| TWO_PI * ((t - c0) / t_fit).rem_euclid(1.0)).collect();
+            let (mu, se) = tukey_circular_mean(&phis)?;
+            Some((mu, se, t_fit))
         }
     }
+}
 
-    let (c0, t_fit, spread_ratio) = fit_spindle_clock_envelope(ta, t_approx)?;
-    if spread_ratio > 0.12 {
-        return None;
-    }
-    let phis: Vec<f64> = tb
-        .iter()
-        .map(|&t| TWO_PI * ((t - c0) / t_fit).rem_euclid(1.0))
-        .collect();
-    let (mu, se) = tukey_circular_mean(&phis)?;
-    Some((mu, se, t_fit))
+pub fn combine_bidirectional_phase(phi_ab: f64, sig_ab: f64, phi_ba: f64, sig_ba: f64) -> (f64, f64, f64) {
+    let asym = wrap_pi(phi_ab + phi_ba);
+    let phi_sym = (phi_ab - 0.5 * asym).rem_euclid(TWO_PI);
+    let sig_comb = 0.5 * (sig_ab * sig_ab + sig_ba * sig_ba).sqrt();
+    (phi_sym, sig_comb.max(0.0005), asym.to_degrees())
 }
 
 pub fn solve_stage1_coherence(obs: &[PhaseObs]) -> Result<(f64, f64), String> {
@@ -546,8 +626,8 @@ fn eval_spiral_predictions(
     let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
     let mut out = Vec::with_capacity(obs.len());
     for o in obs {
-        let (_, tha) = g.arc_length_to_polar((o.na as f64) * SEC_MM_NOM);
-        let (_, thb) = g.arc_length_to_polar((o.nb as f64) * SEC_MM_NOM);
+        let (_, tha) = g.arc_length_to_polar_exact((o.na as f64) * SEC_MM_NOM);
+        let (_, thb) = g.arc_length_to_polar_exact((o.nb as f64) * SEC_MM_NOM);
         out.push(thb - tha);
     }
     out
@@ -578,7 +658,7 @@ pub fn solve_full_poly_lm_warm(
     init_params: [f64; 5],
     poly_order: usize,
 ) -> (f64, f64, f64, f64, f64, f64, usize) {
-    let mut params = init_params;
+    let mut params = solve_von_mises_pre_lm(obs, total_sectors, init_params, poly_order);
     let n_active = 2 + poly_order.min(3);
     let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
     let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
@@ -728,6 +808,254 @@ pub fn solve_full_poly_lm_warm(
         999.0
     };
     (params[0], params[1], params[2], params[3], params[4], rms_deg, inliers)
+}
+
+fn solve_linear_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for row in (col + 1)..n {
+            let v = a[row][col].abs();
+            if v > max_v { max_v = v; piv = row; }
+        }
+        if max_v < 1e-22 { return None; }
+        if piv != col { a.swap(col, piv); b.swap(col, piv); }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..n { a[row][k] -= factor * a[col][k]; }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = vec![0.0_f64; n];
+    for row in (0..n).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..n { sum -= a[row][k] * x[k]; }
+        x[row] = sum / a[row][row];
+    }
+    Some(x)
+}
+
+fn invert_spd(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    let mut inv = vec![vec![0.0_f64; n]; n];
+    for col in 0..n {
+        let mut e = vec![0.0_f64; n];
+        e[col] = 1.0;
+        let x = solve_linear_dense(a.to_vec(), e)?;
+        for row in 0..n { inv[row][col] = x[row]; }
+    }
+    Some(inv)
+}
+
+pub fn solve_von_mises_pre_lm(obs: &[PhaseObs], total_sectors: usize, init_params: [f64; 5], poly_order: usize) -> [f64; 5] {
+    let mut params = init_params;
+    let n_active = 2 + poly_order.min(3);
+    let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
+    let reg = [0.0, 0.0, 1.5e3, 4e3, 1.2e4];
+    let w0: Vec<f64> = obs.iter().map(|o| { let s = o.sigma.max(0.002); 1.0 / (s * s) }).collect();
+    let mut lam = 1e-2_f64;
+    for _it in 0..10 {
+        let pred = eval_spiral_predictions(obs, total_sectors, &params);
+        let mut cost_old = 0.0_f64;
+        for (i, o) in obs.iter().enumerate() { cost_old += w0[i] * (1.0 - wrap_pi(o.phi - pred[i]).cos()); }
+        for j in 0..n_active { cost_old += 0.5 * reg[j] * params[j] * params[j]; }
+        let mut jac_cols = Vec::with_capacity(n_active);
+        for j in 0..n_active {
+            let mut p_plus = params; p_plus[j] += eps[j];
+            let pred_p = eval_spiral_predictions(obs, total_sectors, &p_plus);
+            jac_cols.push((0..obs.len()).map(|i| (pred_p[i] - pred[i]) / eps[j]).collect::<Vec<f64>>());
+        }
+        let mut h = [[0.0_f64; 5]; 5];
+        let mut g = [0.0_f64; 5];
+        for (i, o) in obs.iter().enumerate() {
+            let d = wrap_pi(o.phi - pred[i]);
+            let wi = w0[i]; let s_d = d.sin(); let c_d = d.cos().max(0.15);
+            for j in 0..n_active {
+                let jj = jac_cols[j][i];
+                g[j] += wi * jj * s_d;
+                for k in j..n_active { h[j][k] += wi * c_d * jj * jac_cols[k][i]; }
+            }
+        }
+        for j in 0..n_active {
+            for k in 0..j { h[j][k] = h[k][j]; }
+            h[j][j] += reg[j] + lam * h[j][j].max(1e-6);
+            g[j] -= reg[j] * params[j];
+        }
+        let dp = match solve_linear_small(h, g, n_active) { Some(v) => v, None => { lam = (lam * 10.0).min(1e6); continue; } };
+        let mut cand = params;
+        for j in 0..n_active { cand[j] += dp[j]; }
+        cand[0] = cand[0].clamp(21.5, 26.5); cand[1] = cand[1].clamp(50.0, 59.5);
+        cand[2] = cand[2].clamp(-0.005, 0.005); cand[3] = cand[3].clamp(-0.005, 0.005); cand[4] = cand[4].clamp(-0.005, 0.005);
+        let pred_new = eval_spiral_predictions(obs, total_sectors, &cand);
+        let mut cost_new = 0.0_f64;
+        for (i, o) in obs.iter().enumerate() { cost_new += w0[i] * (1.0 - wrap_pi(o.phi - pred_new[i]).cos()); }
+        for j in 0..n_active { cost_new += 0.5 * reg[j] * cand[j] * cand[j]; }
+        if cost_new < cost_old {
+            params = cand; lam = (lam * 0.35).max(1e-6);
+            if dp[0].abs().max(dp[1].abs()) < 1e-7 { break; }
+        } else { lam = (lam * 5.0).min(1e6); }
+    }
+    params
+}
+
+pub fn predict_next_safe_lba(obs: &[PhaseObs], total_sectors: usize, params: &[f64; 5], poly_order: usize, n_start: usize, cur_b: usize, n_end: usize) -> usize {
+    let cur_dn = cur_b.saturating_sub(n_start).max(2048);
+    let min_next = (cur_b + (cur_dn / 4).max(1024)).min(n_end);
+    let max_next = (n_start + ((cur_dn as f64) * 2.2) as usize).min(n_end);
+    if min_next >= n_end || obs.len() < 8 { return (((n_start + ((cur_dn as f64) * 1.55) as usize) / 16) * 16).min(n_end); }
+    let n_active = 2 + poly_order.min(3);
+    let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
+    let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
+    let pred = eval_spiral_predictions(obs, total_sectors, params);
+    let mut jac_cols = Vec::with_capacity(n_active);
+    for j in 0..n_active {
+        let mut p_plus = *params; p_plus[j] += eps[j];
+        let pred_p = eval_spiral_predictions(obs, total_sectors, &p_plus);
+        jac_cols.push((0..obs.len()).map(|i| (pred_p[i] - pred[i]) / eps[j]).collect::<Vec<f64>>());
+    }
+    let mut h = vec![vec![0.0_f64; n_active]; n_active];
+    for (i, o) in obs.iter().enumerate() {
+        if wrap_pi(o.phi - pred[i]).abs().to_degrees() > 30.0 { continue; }
+        let s = o.sigma.max(0.002); let wi = 1.0 / (s * s);
+        for j in 0..n_active { for k in j..n_active { h[j][k] += wi * jac_cols[j][i] * jac_cols[k][i]; } }
+    }
+    for j in 0..n_active { for k in 0..j { h[j][k] = h[k][j]; } h[j][j] += reg[j] + 1e-6; }
+    let cov = match invert_spd(&h) { Some(c) => c, None => return (((n_start + ((cur_dn as f64) * 1.55) as usize) / 16) * 16).min(n_end) };
+    let mut s_base = RenderSettings::from_preset(&builtin_presets()[0]);
+    s_base.inner_radius_mm = params[0]; s_base.outer_radius_mm = params[1]; s_base.total_sectors = total_sectors;
+    s_base.channel_bit_length_nm = NOMINAL_B_NM; s_base.pitch_linear = params[2]; s_base.pitch_quadratic = params[3]; s_base.pitch_cubic = params[4];
+    let g_base = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s_base);
+    let (_, tha0) = g_base.arc_length_to_polar_exact(((n_start + 16) as f64) * SEC_MM_NOM);
+    let mut g_plus = Vec::with_capacity(n_active);
+    let mut tha_plus = Vec::with_capacity(n_active);
+    for j in 0..n_active {
+        let mut sp = s_base.clone();
+        match j { 0 => sp.inner_radius_mm += eps[0], 1 => sp.outer_radius_mm += eps[1], 2 => sp.pitch_linear += eps[2], 3 => sp.pitch_quadratic += eps[3], _ => sp.pitch_cubic += eps[4] }
+        let gp = SpiralGeometry::new(DiscMediaType::DvdPlusR, &sp);
+        let (_, ta) = gp.arc_length_to_polar_exact(((n_start + 16) as f64) * SEC_MM_NOM);
+        g_plus.push(gp); tha_plus.push(ta);
+    }
+    for step in (0..=7).rev() {
+        let frac = (step as f64) / 7.0;
+        let cand = (((min_next as f64) + frac * ((max_next - min_next) as f64)) as usize / 16) * 16;
+        let (_, thb0) = g_base.arc_length_to_polar_exact(((cand + 16) as f64) * SEC_MM_NOM);
+        let dth0 = thb0 - tha0;
+        let mut jv = vec![0.0_f64; n_active];
+        for j in 0..n_active {
+            let (_, thbp) = g_plus[j].arc_length_to_polar_exact(((cand + 16) as f64) * SEC_MM_NOM);
+            jv[j] = ((thbp - tha_plus[j]) - dth0) / eps[j];
+        }
+        let mut var = 0.0_f64;
+        for r in 0..n_active { for c in 0..n_active { var += jv[r] * cov[r][c] * jv[c]; } }
+        if 3.0 * var.max(0.0).sqrt().to_degrees() <= 50.0 { return cand.max(min_next).min(n_end); }
+    }
+    ((min_next / 16) * 16).min(n_end)
+}
+
+pub fn extract_validated_phase_spline(obs: &[PhaseObs], total_sectors: usize, params: &[f64; 5]) -> (Vec<(f64, f64)>, f64, f64) {
+    let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+    s.inner_radius_mm = params[0]; s.outer_radius_mm = params[1]; s.total_sectors = total_sectors;
+    s.channel_bit_length_nm = NOMINAL_B_NM; s.pitch_linear = params[2]; s.pitch_quadratic = params[3]; s.pitch_cubic = params[4];
+    let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+    let span_r = (g.r_out - g.r_in).max(1.0);
+    let mut rows: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(obs.len());
+    let mut base_ss = 0.0_f64;
+    for o in obs {
+        let (ra, tha) = g.arc_length_to_polar_exact((o.na as f64) * SEC_MM_NOM);
+        let (rb, thb) = g.arc_length_to_polar_exact((o.nb as f64) * SEC_MM_NOM);
+        let res_deg = wrap_pi(o.phi - (thb - tha)).to_degrees();
+        if res_deg.abs() <= 25.0 {
+            let ua = ((ra - g.r_in) / span_r).clamp(0.0, 1.0);
+            let ub = ((rb - g.r_in) / span_r).clamp(0.0, 1.0);
+            let sig_deg = o.sigma.to_degrees().max(0.25);
+            rows.push((ua, ub, res_deg, 1.0 / (sig_deg * sig_deg)));
+            base_ss += res_deg * res_deg;
+        }
+    }
+    let m = rows.len();
+    if m < 20 { let b = if m > 0 { (base_ss / (m as f64)).sqrt() } else { 999.0 }; return (Vec::new(), b, b); }
+    let base_rms = (base_ss / (m as f64)).sqrt();
+    const K: usize = 11;
+    const NFREE: usize = K - 1;
+    let hat_row = |u: f64| -> [f64; NFREE] {
+        let mut h = [0.0_f64; NFREE];
+        let pos = u.clamp(0.0, 1.0) * ((K - 1) as f64);
+        let lo = (pos.floor() as usize).min(K - 2);
+        let t = pos - (lo as f64);
+        if lo >= 1 { h[lo - 1] = 1.0 - t; }
+        h[lo] = t;
+        h
+    };
+    let mut a_mat: Vec<[f64; NFREE]> = Vec::with_capacity(m);
+    for &(ua, ub, _, _) in &rows {
+        let ha = hat_row(ua); let hb = hat_row(ub);
+        let mut diff = [0.0_f64; NFREE];
+        for j in 0..NFREE { diff[j] = hb[j] - ha[j]; }
+        a_mat.push(diff);
+    }
+    let mut atwa = vec![vec![0.0_f64; NFREE]; NFREE];
+    let mut atwr = vec![0.0_f64; NFREE];
+    for i in 0..m {
+        let w = rows[i].3; let r = rows[i].2;
+        for j in 0..NFREE {
+            atwr[j] += w * a_mat[i][j] * r;
+            for k in j..NFREE { atwa[j][k] += w * a_mat[i][j] * a_mat[i][k]; }
+        }
+    }
+    for j in 0..NFREE { for k in 0..j { atwa[j][k] = atwa[k][j]; } }
+    let mut dtd = vec![vec![0.0_f64; NFREE]; NFREE];
+    for k in 1..(K - 1) {
+        let mut drow = [0.0_f64; NFREE];
+        if k >= 2 { drow[k - 2] = 1.0; }
+        drow[k - 1] = -2.0; drow[k] = 1.0;
+        for r in 0..NFREE { for c in 0..NFREE { dtd[r][c] += drow[r] * drow[c]; } }
+    }
+    let mut best_loocv = base_rms;
+    let mut best_c: Option<Vec<f64>> = None;
+    for &lam in &[0.005_f64, 0.02, 0.1, 0.5, 2.5, 12.0, 60.0] {
+        let mut mat = atwa.clone();
+        for r in 0..NFREE { for c in 0..NFREE { mat[r][c] += lam * dtd[r][c]; } mat[r][r] += 1e-4; }
+        let inv = match invert_spd(&mat) { Some(v) => v, None => continue };
+        let mut c_sol = vec![0.0_f64; NFREE];
+        for r in 0..NFREE { for c in 0..NFREE { c_sol[r] += inv[r][c] * atwr[c]; } }
+        if c_sol.iter().any(|&v| v.abs() > 45.0) { continue; }
+        let mut loo_ss = 0.0_f64;
+        let mut valid_loo = true;
+        for i in 0..m {
+            let mut pred_i = 0.0_f64; let mut h_ii = 0.0_f64;
+            for r in 0..NFREE {
+                pred_i += a_mat[i][r] * c_sol[r];
+                let mut inv_ar = 0.0_f64;
+                for c in 0..NFREE { inv_ar += inv[r][c] * a_mat[i][c]; }
+                h_ii += a_mat[i][r] * inv_ar;
+            }
+            let e_loo = (rows[i].2 - pred_i) / (1.0 - h_ii * rows[i].3).max(0.15);
+            if !e_loo.is_finite() { valid_loo = false; break; }
+            loo_ss += e_loo * e_loo;
+        }
+        if !valid_loo { continue; }
+        let loocv_rms = (loo_ss / (m as f64)).sqrt();
+        if loocv_rms < best_loocv { best_loocv = loocv_rms; best_c = Some(c_sol); }
+    }
+    let c_opt = match best_c { Some(v) => v, None => return (Vec::new(), base_rms, base_rms) };
+    if best_loocv > base_rms * 0.85 || (base_rms - best_loocv) < 0.4 { return (Vec::new(), base_rms, best_loocv); }
+    let mut knots = Vec::with_capacity(K);
+    knots.push((0.0, 0.0));
+    for j in 0..NFREE { knots.push((((j + 1) as f64) / ((K - 1) as f64), c_opt[j])); }
+    s.phase_corr_knots = knots.clone();
+    let g_sp = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+    let mut sp_ss = 0.0_f64;
+    for o in obs {
+        let (_, tha) = g_sp.arc_length_to_polar_exact((o.na as f64) * SEC_MM_NOM);
+        let (_, thb) = g_sp.arc_length_to_polar_exact((o.nb as f64) * SEC_MM_NOM);
+        let res_deg = wrap_pi(o.phi - (thb - tha)).to_degrees();
+        if res_deg.abs() <= 25.0 { sp_ss += res_deg * res_deg; }
+    }
+    let sp_rms = (sp_ss / (m as f64)).sqrt();
+    if sp_rms < base_rms * 0.90 { (knots, sp_rms, best_loocv) } else { (Vec::new(), base_rms, best_loocv) }
 }
 
 #[cfg(test)]
