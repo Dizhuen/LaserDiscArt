@@ -8,6 +8,69 @@ pub struct SpiralGeometry {
 }
 const LUT_STEPS: usize = 16384;
 
+pub fn eval_phase_spline_deg(knots: &[(f64, f64)], u_in: f64) -> f64 {
+    let n = knots.len();
+    if n == 0 { return 0.0; }
+    if n == 1 { return knots[0].1; }
+    let u = u_in.clamp(0.0, 1.0);
+    if u <= knots[0].0 { return knots[0].1; }
+    if u >= knots[n - 1].0 { return knots[n - 1].1; }
+    if n == 2 {
+        let span = (knots[1].0 - knots[0].0).max(1e-9);
+        let t = (u - knots[0].0) / span;
+        return knots[0].1 + t * (knots[1].1 - knots[0].1);
+    }
+    let mut h = Vec::with_capacity(n - 1);
+    let mut delta = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let hi = (knots[i + 1].0 - knots[i].0).max(1e-9);
+        h.push(hi);
+        delta.push((knots[i + 1].1 - knots[i].1) / hi);
+    }
+    let mut m = vec![0.0_f64; n];
+    m[0] = delta[0];
+    m[n - 1] = delta[n - 2];
+    for i in 1..(n - 1) {
+        if delta[i - 1] * delta[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+        }
+    }
+    for i in 0..(n - 1) {
+        if delta[i].abs() < 1e-12 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / delta[i];
+            let b = m[i + 1] / delta[i];
+            let s2 = a * a + b * b;
+            if s2 > 9.0 {
+                let tau = 3.0 / s2.sqrt();
+                m[i] = tau * a * delta[i];
+                m[i + 1] = tau * b * delta[i];
+            }
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = n - 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1;
+        if knots[mid].0 <= u { lo = mid; } else { hi = mid; }
+    }
+    let hi_step = h[lo];
+    let t = ((u - knots[lo].0) / hi_step).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * knots[lo].1 + h10 * hi_step * m[lo] + h01 * knots[lo + 1].1 + h11 * hi_step * m[lo + 1]
+}
+
 impl SpiralGeometry {
     pub fn new(media_type: DiscMediaType, s: &RenderSettings) -> Self {
         let r_in = s.inner_radius_mm.clamp(15.0, 50.0);
@@ -34,15 +97,33 @@ impl SpiralGeometry {
             lut_theta[i] = acc_th;
         }
         let norm = acc_l / total_length_mm;
-        for i in 0..=LUT_STEPS { lut_l[i] /= norm; lut_theta[i] /= norm; }
+        for i in 0..=LUT_STEPS {
+            lut_l[i] /= norm;
+            lut_theta[i] /= norm;
+        }
         base_pitch_mm *= norm;
+        if !s.phase_corr_knots.is_empty() {
+            let mut sorted = s.phase_corr_knots.clone();
+            sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for i in 0..=LUT_STEPS {
+                let u = (i as f64) / (LUT_STEPS as f64);
+                lut_theta[i] += eval_phase_spline_deg(&sorted, u).to_radians();
+            }
+        }
         Self { r_in, r_out, total_length_mm, base_pitch_mm, lut_l, lut_r, lut_theta }
     }
     pub fn avg_pitch_um(&self) -> f64 { self.base_pitch_mm * 1000.0 }
     pub fn estimated_turns(&self) -> f64 { (self.r_out - self.r_in) / self.base_pitch_mm }
     #[inline]
+    pub fn theta_at_u(&self, u: f64) -> f64 {
+        let pos = u.clamp(0.0, 1.0) * (LUT_STEPS as f64);
+        let lo = (pos.floor() as usize).min(LUT_STEPS - 1);
+        let t = pos - (lo as f64);
+        self.lut_theta[lo] + t * (self.lut_theta[lo + 1] - self.lut_theta[lo])
+    }
+    #[inline]
     pub fn arc_length_to_polar(&self, length_mm: f64) -> (f64, f64) {
-        if length_mm <= 0.0 { return (self.r_in, 0.0); }
+        if length_mm <= 0.0 { return (self.r_in, self.lut_theta[0]); }
         if length_mm >= self.total_length_mm { return (self.r_out, self.lut_theta[LUT_STEPS]); }
         let (mut lo, mut hi) = (0usize, LUT_STEPS);
         while lo + 1 < hi { let mid = (lo + hi) >> 1; if self.lut_l[mid] <= length_mm { lo = mid; } else { hi = mid; } }
