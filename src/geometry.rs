@@ -6,7 +6,7 @@ pub struct SpiralGeometry {
     pub r_in: f64, pub r_out: f64, pub total_length_mm: f64, pub base_pitch_mm: f64,
     lut_l: Vec<f64>, lut_r: Vec<f64>, lut_theta: Vec<f64>,
 }
-const LUT_STEPS: usize = 4096;
+const LUT_STEPS: usize = 16384;
 
 impl SpiralGeometry {
     pub fn new(media_type: DiscMediaType, s: &RenderSettings) -> Self {

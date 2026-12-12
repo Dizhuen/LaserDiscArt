@@ -5,7 +5,7 @@ use crate::encoding::{generate_cd_bin_cue, generate_dvd_iso, launch_imgburn};
 use crate::geometry::SpiralGeometry;
 use crate::imaging::{build_fast_gray_grid, build_tone_grid, DiscMaskLut, ImageLayer, SourcePhoto};
 use crate::models::{
-    builtin_presets, CalibrationProgress, CalibrationResult, DiscPreset, DitheringMode,
+    builtin_presets, CalibrationProgress, CalibrationResult, DiscPreset, DitheringMode, DvdDsvMode,
     PreviewMode, RenderSettings,
 };
 use eframe::egui;
@@ -350,7 +350,7 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v2.0 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v2.2 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
                     ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK-автокалибровка v2.0 • {mode_tag}")).small().weak());
                 });
@@ -594,7 +594,18 @@ impl eframe::App for LaserDiscApp {
                 ui.strong("6. Экспорт образа для ImgBurn");
                 changed |= ui.add(egui::Slider::new(&mut self.settings.coverage_percent, 15.0..=100.0).text("Охват диска (%)")).changed();
                 if is_dvd {
-                    ui.checkbox(&mut self.settings.use_dsv_bridge, "DVD: защита читаемости DSV (0x24/0x55)");
+                          egui::ComboBox::from_id_salt("dsv_combo")
+                        .width(325.0)
+                        .selected_text(match self.settings.dvd_dsv_mode {
+                            DvdDsvMode::WriteSafeL1 => "DVD DSV: WriteSafe 1 (баланс для DVD+RW)",
+                            DvdDsvMode::Off => "DVD DSV: Выкл. (макс. контраст 0x92/0xA5)",
+                            DvdDsvMode::WriteSafeL2 => "DVD DSV: WriteSafe 2 (макс. читаемость)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.dvd_dsv_mode, DvdDsvMode::WriteSafeL1, "DVD DSV: WriteSafe 1 (баланс для DVD+RW)");
+                            ui.selectable_value(&mut self.settings.dvd_dsv_mode, DvdDsvMode::Off, "DVD DSV: Выкл. (макс. контраст 0x92/0xA5)");
+                            ui.selectable_value(&mut self.settings.dvd_dsv_mode, DvdDsvMode::WriteSafeL2, "DVD DSV: WriteSafe 2 (макс. читаемость)");
+                        });
                     ui.checkbox(&mut self.settings.include_iso9660, "DVD: заголовок ISO9660 (метка тома)");
                     ui.horizontal(|ui| { ui.label("Метка:"); ui.text_edit_singleline(&mut self.settings.volume_label); });
                 } else {

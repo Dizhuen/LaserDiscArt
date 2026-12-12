@@ -1,8 +1,8 @@
 use crate::geometry::{build_dvd_payload_bit_offsets, SpiralGeometry};
 use crate::models::{
     DiscMediaType, RenderSettings, CD_BYTES_PER_SECTOR, CD_SECTORS_PER_SECOND, DVD_BYTES_PER_SECTOR,
-    DVD_CHANNEL_BITS_PER_SECTOR, DVD_CLUSTERED_BYTE, DVD_DISPERSED_BYTE, DVD_DSV_CLUSTERED_BYTE,
-    DVD_DSV_DISPERSED_BYTE, ISO9660_HEADER_SECTORS,
+    DVD_CHANNEL_BITS_PER_SECTOR, DVD_CLUSTERED_BYTE, DVD_DISPERSED_BYTE, DvdDsvMode,
+    DVD_WRITESAFE_BRIGHT, DVD_WRITESAFE_DARK_L1, DVD_WRITESAFE_DARK_L2, ISO9660_HEADER_SECTORS,
 };
 use rayon::prelude::*;
 use std::fs::File;
@@ -107,7 +107,7 @@ fn generate_dvd_iso_inner(
 
     let half_grid = (grid_size as f64) * 0.5;
     let inv_outer_r = half_grid / geometry.r_out;
-    let use_dsv = settings.use_dsv_bridge;
+    let dsv_mode = settings.dvd_dsv_mode;
     const BATCH: usize = 1024;
     let mut batch_buf = vec![0u8; BATCH * DVD_BYTES_PER_SECTOR];
 
@@ -135,14 +135,33 @@ fn generate_dvd_iso_inner(
                 let py = (half_grid + r * th.sin() * inv_outer_r) as isize;
                 let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
                 let is_bright = tone >= 128;
-                // Every 16th byte, emit an ECMA-267 DSV-selectable byte (<= 87 = 0x57) so the burner's
-                // EFMPlus encoder can always flip polarity and keep DC balance bounded on solid areas.
-                let q = if use_dsv && (k & 15) == 0 {
-                    if is_bright { DVD_DSV_CLUSTERED_BYTE } else { DVD_DSV_DISPERSED_BYTE }
-                } else if is_bright {
-                    DVD_CLUSTERED_BYTE
-                } else {
-                    DVD_DISPERSED_BYTE
+                let q = match dsv_mode {
+                    DvdDsvMode::Off => {
+                        if is_bright { DVD_CLUSTERED_BYTE } else { DVD_DISPERSED_BYTE }
+                    }
+                    DvdDsvMode::WriteSafeL1 => {
+                        if (k & 3) == 0 {
+                            let idx = (lba.wrapping_add(k >> 2)) & 3;
+                            if is_bright { DVD_WRITESAFE_BRIGHT[idx] } else { DVD_WRITESAFE_DARK_L1[idx] }
+                        } else if is_bright {
+                            DVD_CLUSTERED_BYTE
+                        } else {
+                            DVD_DISPERSED_BYTE
+                        }
+                    }
+                    DvdDsvMode::WriteSafeL2 => {
+                        if is_bright {
+                            if (k & 3) == 0 {
+                                DVD_WRITESAFE_BRIGHT[(lba.wrapping_add(k >> 2)) & 3]
+                            } else {
+                                DVD_CLUSTERED_BYTE
+                            }
+                        } else if (k & 1) == 0 {
+                            DVD_WRITESAFE_DARK_L2[(lba.wrapping_add(k >> 1)) & 3]
+                        } else {
+                            DVD_DISPERSED_BYTE
+                        }
+                    }
                 };
                 sector_out[k] = q ^ ks[k];
             }
@@ -290,19 +309,21 @@ mod tests {
         assert_eq!(offs[2047], 35480);
     }
     #[test]
-    fn test_dvd_dsv_bytes_in_selectable_range() {
-        assert!(DVD_DSV_CLUSTERED_BYTE <= 87);
-        assert!(DVD_DSV_DISPERSED_BYTE <= 87);
+    fn test_writesafe_tables_include_dsv_selectable_bytes() {
+        assert!(DVD_WRITESAFE_DARK_L1.iter().any(|&b| b <= 87));
+        assert_eq!(DVD_WRITESAFE_BRIGHT, [0x90, 0x94, 0x98, 0x9D]);
+        assert_eq!(DVD_WRITESAFE_DARK_L1, [0x3B, 0x3C, 0x63, 0x64]);
+        assert_eq!(DVD_WRITESAFE_DARK_L2, [0x58, 0x5D, 0xB0, 0xB7]);
     }
     #[test]
-    fn test_akita_preset_geometry() {
+    fn test_arita_dvdrw_preset_geometry() {
         let presets = builtin_presets();
-        let akita = &presets[0];
-        assert_eq!(akita.id, "akita-dvdrw-ricohjpn-w11-01");
-        assert_eq!(akita.total_sectors, 2_295_104);
-        assert_eq!(akita.total_sectors % 16, 0);
-        let s = RenderSettings::from_preset(akita);
-        let g = SpiralGeometry::new(akita.media_type, &s);
+        let arita = &presets[0];
+        assert_eq!(arita.id, "arita-dvdrw-ricohjpn-w11-01");
+        assert_eq!(arita.total_sectors, 2_295_104);
+        assert_eq!(arita.total_sectors % 16, 0);
+        let s = RenderSettings::from_preset(arita);
+        let g = SpiralGeometry::new(arita.media_type, &s);
         assert!((g.avg_pitch_um() - 0.7400).abs() < 0.0005);
     }
     #[test]
