@@ -25,9 +25,17 @@ pub const CD_BYTES_PER_SECTOR: usize = 2352;
 pub const CD_SECTORS_PER_SECOND: f64 = 75.0;
 pub const DVD_CLUSTERED_BYTE: u8 = 0x92;
 pub const DVD_DISPERSED_BYTE: u8 = 0xA5;
-// EFMPlus DSV-selectable control bytes (must be <= 87 = 0x57 per ECMA-267 Annex G!)
-pub const DVD_DSV_CLUSTERED_BYTE: u8 = 0x24; // 36 <= 87, alternates DSV while preserving clustered optical density
-pub const DVD_DSV_DISPERSED_BYTE: u8 = 0x55; // 85 <= 87, alternates DSV while preserving dispersed optical density
+// Hardware-verified WriteSafe DSV-breaking rotation tables (keeps DVD+RW/DVD-R 100% readable while preserving contrast)
+pub const DVD_WRITESAFE_BRIGHT: [u8; 4] = [0x90, 0x94, 0x98, 0x9D];
+pub const DVD_WRITESAFE_DARK_L1: [u8; 4] = [0x3B, 0x3C, 0x63, 0x64];
+pub const DVD_WRITESAFE_DARK_L2: [u8; 4] = [0x58, 0x5D, 0xB0, 0xB7];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DvdDsvMode {
+    Off,
+    WriteSafeL1,
+    WriteSafeL2,
+}
 pub const ISO9660_HEADER_SECTORS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +60,8 @@ pub struct DiscPreset {
 pub fn builtin_presets() -> Vec<DiscPreset> {
     vec![
         DiscPreset {
-            id: "akita-dvdrw-ricohjpn-w11-01",
-            name: "Akita (DVD+RW, RICOHJPN-W11-01)",
+            id: "arita-dvdrw-ricohjpn-w11-01",
+            name: "Arita 4X DVD+RW (Ritek / RICOHJPN-W11-01)",
             media_type: DiscMediaType::DvdPlusR,
             total_sectors: 2_295_104,
             usable_sectors: 2_295_104,
@@ -64,7 +72,7 @@ pub fn builtin_presets() -> Vec<DiscPreset> {
             pitch_linear: 0.0,
             pitch_quadratic: 0.0,
             pitch_cubic: 0.0,
-            notes: "Ваш диск Akita DVD+RW (RICOHJPN-W11-01, 2 295 104 сектора). Перед прожигом фото выполните «Автокалибровку диска в приводе» — это устранит спиральное смазывание в круги.",
+            notes: "Arita 4X DVD+RW (Ritek, MID: RICOHJPN-W11-01, фазоизменяемый слой AgInSbTe, 2 295 104 сектора, 2.4x/4x CLV). Для лучшего контраста: Atkinson + Контраст +25..35, запись на 4x (или 2.4x).",
         },
         DiscPreset { id: "verbatim-dvdr-azo-43533", name: "Verbatim DVD-R AZO (43533) — лучший контраст", media_type: DiscMediaType::DvdMinusR, total_sectors: 2_297_888, usable_sectors: 2_297_888, inner_radius_mm: 23.9914606277, outer_radius_mm: 57.9648936579, channel_bit_length_nm: 133.33, linear_velocity_mm_s: 0.0, pitch_linear: -3.9256854319227684e-5, pitch_quadratic: 6.964795915429915e-5, pitch_cubic: -4.670918950137523e-5, notes: "Откалиброванный профиль для тёмно-фиолетового красителя AZO. Скорость ImgBurn: 4x." },
         DiscPreset { id: "standard-dvdr-12cm", name: "Стандартный DVD-R 12 см (ECMA-359, 4.7 ГБ)", media_type: DiscMediaType::DvdMinusR, total_sectors: 2_298_496, usable_sectors: 2_297_888, inner_radius_mm: 24.0, outer_radius_mm: 58.0, channel_bit_length_nm: 133.33, linear_velocity_mm_s: 0.0, pitch_linear: 0.0, pitch_quadratic: 0.0, pitch_cubic: 0.0, notes: "Номинальная геометрия ECMA-359. Рекомендуется автокалибровка." },
@@ -82,7 +90,7 @@ pub struct RenderSettings {
     pub inner_radius_mm: f64, pub outer_radius_mm: f64, pub total_sectors: usize, pub usable_sectors: usize,
     pub channel_bit_length_nm: f64, pub linear_velocity_mm_s: f64,
     pub pitch_linear: f64, pub pitch_quadratic: f64, pub pitch_cubic: f64,
-    pub coverage_percent: f32, pub use_dsv_bridge: bool, pub include_iso9660: bool,
+    pub coverage_percent: f32, pub dvd_dsv_mode: DvdDsvMode, pub include_iso9660: bool,
     pub volume_label: String, pub use_circ_precomp: bool,
 }
 
@@ -95,8 +103,8 @@ impl RenderSettings {
             total_sectors: p.total_sectors, usable_sectors: p.usable_sectors,
             channel_bit_length_nm: p.channel_bit_length_nm, linear_velocity_mm_s: p.linear_velocity_mm_s,
             pitch_linear: p.pitch_linear, pitch_quadratic: p.pitch_quadratic, pitch_cubic: p.pitch_cubic,
-            coverage_percent: 100.0, use_dsv_bridge: true, include_iso9660: true,
-            volume_label: "AKITA_DISC_ART".to_string(), use_circ_precomp: true,
+            coverage_percent: 100.0, dvd_dsv_mode: DvdDsvMode::WriteSafeL1, include_iso9660: true,
+            volume_label: "ARITA_DISC_ART".to_string(), use_circ_precomp: true,
         }
     }
     pub fn apply_preset(&mut self, p: &DiscPreset) {
