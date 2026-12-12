@@ -152,28 +152,83 @@ pub fn build_tone_grid(layers: &[ImageLayer], grid_size: usize, media_type: Disc
     quantize_and_dither(&gray, &mask, grid_size, s.dithering, levels)
 }
 
+/// Universal multi-scale harmonic optical calibration target:
+/// - Exact ~50% optical duty cycle at every radius (optimal DSV & servo tracking on DVD+RW/DVD-R/CD-R)
+/// - 4/12/36/60 phase-locked sectors (odd counts 1/3/9/15 per quadrant -> unbroken cardinal step edges at 0/90/180/270 deg)
+/// - Asymmetric clockwise chirality arrow at 0..24 deg (3 o'clock -> 6 o'clock) to verify non-mirrored orientation
+/// - Contrasting inner/outer guard rings to verify exact radial coverage
 pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
     let mut grid = vec![0u8; size * size];
     let half = (size as f64) * 0.5;
-    let (outer_r, inner_r) = (s.outer_radius_mm, s.inner_radius_mm);
-    let mid_r = 0.5 * (inner_r + outer_r);
+    let outer_r = s.outer_radius_mm.max(s.inner_radius_mm + 2.0);
+    let inner_r = s.inner_radius_mm;
+    let span = outer_r - inner_r;
     let mm_per_px = outer_r / half;
+
     for y in 0..size {
-        let y_mm = (half - y as f64) * mm_per_px;
+        // Screen Y goes down; matches physical clockwise data-side spiral (0 deg = 3 o'clock, +90 deg = 6 o'clock)
+        let dy_mm = (y as f64 - half) * mm_per_px;
+        let row_off = y * size;
         for x in 0..size {
-            let x_mm = (x as f64 - half) * mm_per_px;
-            let r = (x_mm * x_mm + y_mm * y_mm).sqrt();
-            if r < inner_r || r > outer_r { continue; }
-            let mut ang = y_mm.atan2(x_mm).to_degrees();
-            if ang < 0.0 { ang += 360.0; }
-            let on_ring = (r - (inner_r + 3.0)).abs() < 0.45
-                || (r - mid_r).abs() < 0.45
-                || (r - (outer_r - 3.0)).abs() < 0.45;
-            let arc90 = r * (((ang + 45.0) % 90.0 - 45.0).abs().to_radians());
-            let arc45 = r * (((ang + 22.5) % 45.0 - 22.5).abs().to_radians());
-            let on_marker = (36.0..=46.0).contains(&r) && (4.0..=14.0).contains(&ang);
-            if on_ring || arc90 < 1.2 || arc45 < 0.45 || on_marker {
-                grid[y * size + x] = 255;
+            let dx_mm = (x as f64 - half) * mm_per_px;
+            let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
+            if r < inner_r || r > outer_r {
+                continue;
+            }
+            let u = (r - inner_r) / span;
+            let mut ang = dy_mm.atan2(dx_mm).to_degrees();
+            if ang < 0.0 {
+                ang += 360.0;
+            }
+
+            let mut val: u8 = if u < 0.035 || u > 0.965 {
+                // Inner & outer guard rings (inverted 4-quadrant polarity for crisp boundary contrast)
+                if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 }
+            } else if u < 0.18 || u > 0.82 {
+                // 4-Quadrant Coarse Carrier (90 deg sectors — survives massive uncalibrated spiral drift)
+                let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
+                // Asymmetric clockwise chirality arrow at 0..24 deg in inner bright quadrant
+                if (0.065..=0.155).contains(&u) {
+                    let on_shaft = (0.095..=0.125).contains(&u) && (5.0..=16.0).contains(&ang);
+                    let on_head = (16.0..=24.0).contains(&ang)
+                        && (u - 0.11).abs() <= 0.045 * (1.0 - (ang - 16.0) / 8.0);
+                    if on_shaft || on_head {
+                        v ^= 1;
+                    }
+                }
+                // Outer 0-deg reference notch
+                if (0.845..=0.935).contains(&u) && (4.0..=12.0).contains(&ang) {
+                    v ^= 1;
+                }
+                v
+            } else if u < 0.36 || u > 0.64 {
+                // 12-Sector Medium Harmonic Ring (30 deg sectors, 3x angular sensitivity)
+                if (((ang / 30.0) as usize) & 1) == 0 { 1 } else { 0 }
+            } else if u < 0.46 {
+                // 36-Sector Fine Vernier Ring (10 deg sectors, 9x angular sensitivity)
+                if (((ang / 10.0) as usize) & 1) == 0 { 1 } else { 0 }
+            } else if u < 0.54 {
+                // Center 4-Quadrant Reference Band with crisp mid-radius ring at u = 0.50
+                let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
+                if (u - 0.50).abs() < 0.008 {
+                    v ^= 1;
+                }
+                v
+            } else {
+                // 60-Sector Ultra-Fine Siemens Ring (6 deg sectors, 15x angular sensitivity, odd per 90 deg)
+                if (((ang / 6.0) as usize) & 1) == 0 { 1 } else { 0 }
+            };
+
+            // Crisp 0.40 mm zone-separator rings (local polarity inversion)
+            for b in [0.18_f64, 0.36, 0.46, 0.54, 0.64, 0.82] {
+                if (r - (inner_r + b * span)).abs() < 0.20 {
+                    val ^= 1;
+                    break;
+                }
+            }
+
+            if val != 0 {
+                grid[row_off + x] = 255;
             }
         }
     }

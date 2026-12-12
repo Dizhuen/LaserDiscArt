@@ -455,7 +455,7 @@ impl eframe::App for LaserDiscApp {
 
                 ui.add_space(8.0);
                 ui.strong("3. Геометрия спирали и проверочный узор");
-                if ui.checkbox(&mut self.settings.calibration_mode, "Проверочный диск (4 широких луча + 3 кольца)").changed() { self.mark_dirty(); }
+                if ui.checkbox(&mut self.settings.calibration_mode, "Проверочный диск (гармоническая мишень 4/12/36/60)").changed() { self.mark_dirty(); }
                 let mut changed = false;
                 egui::Grid::new("geo_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     ui.label("Внутр. радиус (мм):");
