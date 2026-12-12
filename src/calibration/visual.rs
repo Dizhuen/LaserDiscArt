@@ -558,13 +558,26 @@ pub fn auto_trace_vernier_from_photo(
     all_rings.sort_by(|a, b| a.u.partial_cmp(&b.u).unwrap_or(std::cmp::Ordering::Equal));
     unwrapped_all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    let base0 = unwrapped_all[0].1;
+    let n_u = unwrapped_all.len();
+    let d_at_0 = if n_u >= 2 {
+        let (u0, y0) = unwrapped_all[0];
+        let (u1, y1) = unwrapped_all[1];
+        y0 + (y1 - y0) * (0.0 - u0) / (u1 - u0).max(1e-6)
+    } else {
+        unwrapped_all[0].1
+    };
     let mut drift_knots = Vec::with_capacity(NUM_BANDS + 2);
     drift_knots.push((0.0, 0.0));
     for &(u, d) in &unwrapped_all {
-        drift_knots.push((u, d - base0));
+        drift_knots.push((u, d - d_at_0));
     }
-    let last_drift = drift_knots.last().map(|x| x.1).unwrap_or(0.0);
+    let last_drift = if n_u >= 2 {
+        let (ua, ya) = unwrapped_all[n_u - 2];
+        let (ub, yb) = unwrapped_all[n_u - 1];
+        (yb + (yb - ya) * (1.0 - ub) / (ub - ua).max(1e-6)) - d_at_0
+    } else {
+        drift_knots.last().map(|x| x.1).unwrap_or(0.0)
+    };
     drift_knots.push((1.0, last_drift));
 
     let mean_conf = all_rings.iter().map(|d| d.confidence).sum::<f64>() / (all_rings.len() as f64);
@@ -727,7 +740,7 @@ mod tests {
         let photo = SourcePhoto { width: sz, height: sz, rgba };
         let tr = auto_trace_vernier_from_photo(&photo, &fit, r_in, r_out).unwrap();
         let outer_drift = tr.drift_knots.last().unwrap().1;
-        assert!((outer_drift - 129.0).abs() < 6.0, "outer_drift={outer_drift}");
+        assert!((outer_drift - 135.0).abs() < 6.0, "outer_drift={outer_drift}");
     }
 
     #[test]
