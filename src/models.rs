@@ -14,9 +14,9 @@ pub enum CalibrationPatternMode {
 impl CalibrationPatternMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MultiZoneSpokes => "Этап 2B: Двухгармоническая мишень Vernier v7.0 (m=2 + m=8 + клин)",
-            Self::CoarsePitchSweep => "Этап 2A: Веер поиска шага v7.0 (исправленный, 8 колец)",
-            Self::VerificationGrid => "Этап 2C: Проверочная сетка 1:1 (0.5° + контраст)",
+            Self::MultiZoneSpokes => "Шаг 2: Точное уточнение v10.0 (20 полос, m=3+9, сплайн)",
+            Self::CoarsePitchSweep => "Шаг 1: Мульти-гипотезная мишень v10.0 (±1.2%, 3×13 полос)",
+            Self::VerificationGrid => "Шаг 3: Проверочная 1:1 (крест + кольца 5 мм + стрелка)",
         }
     }
 }
@@ -194,7 +194,7 @@ impl RenderSettings {
         Self {
             brightness: 0.0, contrast: 10.0, gamma: 1.0, invert: false,
             dithering: DitheringMode::Atkinson, cd_four_level: false, calibration_mode: false,
-            calibration_pattern: CalibrationPatternMode::MultiZoneSpokes,
+            calibration_pattern: CalibrationPatternMode::CoarsePitchSweep,
             pitch_sweep_span_pct: 0.16,
             effects: ImageEffects::preset_dvd_photo_master(),
             export_resolution: 4096,

@@ -219,7 +219,7 @@ impl LaserDiscApp {
         let (p_arc, c_arc, r_arc) = (Arc::clone(&progress), Arc::clone(&cancel_flag), Arc::clone(&result));
         let fallback_sectors = self.settings.total_sectors;
 
-        self.status_text = format!("RTK-Этап 1: Автокалибровка по приводу (SCSI RTK) {drive}...");
+        self.status_text = format!("⚡ Авто-калибровка приводом (22-ступенчатая SCSI-лестница) {drive}...");
         self.calibration_job = Some(CalibrationJob { progress, cancel_flag, result });
 
         thread::spawn(move || {
@@ -390,9 +390,9 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v5.0 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v10.0 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
-                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • Многоступенчатая калибровка v5.0 • Ultra-HD 4096px + 21 эффект • {mode_tag}")).small().weak());
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • Калибровка v10.0 (SCSI-лестница + 1-клик фото) • Ultra-HD 4096px • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };
@@ -474,11 +474,11 @@ impl eframe::App for LaserDiscApp {
                         }
                     });
                     ui.add_space(4.0);
-                    if ui.add_enabled(!is_busy && is_dvd, egui::Button::new(egui::RichText::new("Этап 1: Автокалибровка по приводу (SCSI RTK)").strong()).min_size(egui::vec2(300.0, 30.0))).clicked() {
+                    if ui.add_enabled(!is_busy && is_dvd, egui::Button::new(egui::RichText::new("⚡ Авто-калибровка приводом (22-ступенчатая SCSI-лестница)").strong()).min_size(egui::vec2(300.0, 30.0))).clicked() {
                         self.start_auto_calibration();
                     }
                     ui.add_space(4.0);
-                    if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("Студия калибровки v5.0 (Веер / Вид / Фото / Сплайн)").strong().color(egui::Color32::from_rgb(120, 225, 255))).min_size(egui::vec2(300.0, 32.0))).clicked() {
+                    if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("📷 Студия калибровки v10.0 (1-клик по фото + мишени)").strong().color(egui::Color32::from_rgb(120, 225, 255))).min_size(egui::vec2(300.0, 32.0))).clicked() {
                         self.cal_studio.open = true;
                     }
                     if let Some(ref summary) = self.last_cal_summary {
@@ -499,7 +499,7 @@ impl eframe::App for LaserDiscApp {
 
                 ui.add_space(8.0);
                 ui.strong("3. Геометрия спирали и проверочный узор");
-                if ui.checkbox(&mut self.settings.calibration_mode, "Проверочный диск (гармоническая мишень 4/12/36/60)").changed() { self.mark_dirty(); }
+                if ui.checkbox(&mut self.settings.calibration_mode, "Режим калибровочной мишени v10.0").changed() { self.mark_dirty(); }
                 let mut changed = false;
                 egui::Grid::new("geo_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     ui.label("Внутр. радиус (мм):");

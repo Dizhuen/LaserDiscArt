@@ -1,72 +1,143 @@
-#[derive(Debug, Clone, Default)]
-pub struct PhysicalMediaInfo {
-    pub media_id: String,
-    pub data_start_psn: u32,
-    pub data_end_psn: u32,
-    pub channel_bit_length_nm: f64,
-    pub nominal_pitch_um: f64,
+//! Clean-slate Windows SPTI optical drive transport (v10.0).
+//!
+//! Sends raw MMC/SCSI commands (`INQUIRY`, `READ CAPACITY`, `SET CD SPEED`, `READ(10)` with FUA)
+//! directly via `IOCTL_SCSI_PASS_THROUGH_DIRECT` with a page-aligned transfer buffer and
+//! high-resolution monotonic timestamps around `DeviceIoControl`.
+
+use std::time::Instant;
+
+/// Abstract optical drive transport so the geometric ladder can run on real Windows SPTI
+/// hardware as well as deterministic simulated drives in unit tests.
+pub trait OpticalTransport {
+    fn drive_label(&self) -> &str;
+    fn inquiry(&mut self) -> Result<String, String>;
+    fn read_capacity(&mut self) -> Result<usize, String>;
+    /// Sets read speed to maximum CAV (0xFFFF). Failure is non-fatal on some drives.
+    fn set_max_read_speed(&mut self);
+    /// Reads 1 sector at `lba` (optionally with FUA bit set) and returns completion timestamp
+    /// in nanoseconds since transport creation.
+    fn read_sector_timed(&mut self, lba: u32, fua: bool) -> Result<u64, String>;
+}
+
+/// Enumerates optical CD/DVD/BD drives (`DRIVE_CDROM`) on Windows.
+#[cfg(windows)]
+pub fn detect_optical_drives() -> Vec<String> {
+    let mut drives = Vec::new();
+    let mask = unsafe { win_spti::GetLogicalDrives() };
+    for idx in 0..26u32 {
+        if (mask & (1u32 << idx)) != 0 {
+            let letter = (b'A' + idx as u8) as char;
+            let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+            let kind = unsafe { win_spti::GetDriveTypeW(root.as_ptr()) };
+            if kind == win_spti::DRIVE_CDROM {
+                drives.push(format!("{letter}:"));
+            }
+        }
+    }
+    drives
+}
+
+#[cfg(not(windows))]
+pub fn detect_optical_drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// Opens a Windows SPTI handle for the given drive letter (e.g. `"D:"` or `"E:\\"`).
+#[cfg(windows)]
+pub fn open_spti_drive(drive: &str) -> Result<SptiTransport, String> {
+    SptiTransport::open(drive)
+}
+
+#[cfg(not(windows))]
+pub struct SptiTransport {
+    label: String,
+    _t0: Instant,
+}
+
+#[cfg(not(windows))]
+pub fn open_spti_drive(drive: &str) -> Result<SptiTransport, String> {
+    Err(format!(
+        "Прямой доступ к приводу {drive} (Windows SPTI) доступен только на Windows. Используйте авто-калибровку по фото."
+    ))
+}
+
+#[cfg(not(windows))]
+impl OpticalTransport for SptiTransport {
+    fn drive_label(&self) -> &str {
+        &self.label
+    }
+    fn inquiry(&mut self) -> Result<String, String> {
+        Err("SPTI недоступен на этой ОС".to_string())
+    }
+    fn read_capacity(&mut self) -> Result<usize, String> {
+        Err("SPTI недоступен на этой ОС".to_string())
+    }
+    fn set_max_read_speed(&mut self) {}
+    fn read_sector_timed(&mut self, _lba: u32, _fua: bool) -> Result<u64, String> {
+        Err("SPTI недоступен на этой ОС".to_string())
+    }
 }
 
 #[cfg(windows)]
-pub mod platform {
-    use super::PhysicalMediaInfo;
+mod win_spti {
     use std::ffi::c_void;
-    use std::time::Instant;
 
-    type Handle = *mut c_void;
-    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const FILE_SHARE_WRITE: u32 = 2;
-    const OPEN_EXISTING: u32 = 3;
-    const DRIVE_CDROM: u32 = 5;
-    const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
-    const SCSI_IOCTL_DATA_OUT: u8 = 0;
-    const SCSI_IOCTL_DATA_IN: u8 = 1;
-    const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
-    const THREAD_PRIORITY_NORMAL: i32 = 0;
-    const THREAD_PRIORITY_HIGHEST: i32 = 2;
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const DRIVE_CDROM: u32 = 5;
+    pub const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
+    pub const SCSI_IOCTL_DATA_IN: u8 = 1;
+    pub const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
+    pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    pub const INVALID_HANDLE_VALUE: isize = -1;
+    pub const SENSE_LEN: usize = 32;
+    pub const BUFFER_BYTES: usize = 65_536;
 
     #[repr(C)]
-    struct ScsiPassThroughDirect {
-        length: u16,
-        scsi_status: u8,
-        path_id: u8,
-        target_id: u8,
-        lun: u8,
-        cdb_length: u8,
-        sense_info_length: u8,
-        data_in: u8,
-        data_transfer_length: u32,
-        time_out_value: u32,
-        data_buffer: *mut u8,
-        sense_info_offset: u32,
-        cdb: [u8; 16],
+    #[derive(Clone, Copy)]
+    pub struct ScsiPassThroughDirect {
+        pub length: u16,
+        pub scsi_status: u8,
+        pub path_id: u8,
+        pub target_id: u8,
+        pub lun: u8,
+        pub cdb_length: u8,
+        pub sense_info_length: u8,
+        pub data_in: u8,
+        pub data_transfer_length: u32,
+        pub time_out_value: u32,
+        pub data_buffer: *mut c_void,
+        pub sense_info_offset: u32,
+        pub cdb: [u8; 16],
     }
 
     #[repr(C)]
-    struct SptdWithSense {
-        sptd: ScsiPassThroughDirect,
-        sense: [u8; 32],
+    pub struct SptdWithSense {
+        pub sptd: ScsiPassThroughDirect,
+        pub filler: u32,
+        pub sense: [u8; SENSE_LEN],
     }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetLogicalDrives() -> u32;
-        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
-        fn CreateFileW(
+        pub fn CreateFileW(
             lpFileName: *const u16,
             dwDesiredAccess: u32,
             dwShareMode: u32,
             lpSecurityAttributes: *mut c_void,
             dwCreationDisposition: u32,
             dwFlagsAndAttributes: u32,
-            hTemplateFile: Handle,
-        ) -> Handle;
-        fn DeviceIoControl(
-            hDevice: Handle,
+            hTemplateFile: isize,
+        ) -> isize;
+        pub fn DeviceIoControl(
+            hDevice: isize,
             dwIoControlCode: u32,
             lpInBuffer: *mut c_void,
             nInBufferSize: u32,
@@ -75,260 +146,238 @@ pub mod platform {
             lpBytesReturned: *mut u32,
             lpOverlapped: *mut c_void,
         ) -> i32;
-        fn CloseHandle(hObject: Handle) -> i32;
-        fn GetLastError() -> u32;
-        fn GetCurrentThread() -> Handle;
-        fn SetThreadPriority(hThread: Handle, nPriority: i32) -> i32;
-        fn SetThreadAffinityMask(hThread: Handle, dwThreadAffinityMask: usize) -> usize;
+        pub fn CloseHandle(hObject: isize) -> i32;
+        pub fn GetLastError() -> u32;
+        pub fn GetLogicalDrives() -> u32;
+        pub fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        pub fn VirtualAlloc(
+            lpAddress: *mut c_void,
+            dwSize: usize,
+            flAllocationType: u32,
+            flProtect: u32,
+        ) -> *mut c_void;
+        pub fn VirtualFree(lpAddress: *mut c_void, dwSize: usize, dwFreeType: u32) -> i32;
+        pub fn GetCurrentProcess() -> isize;
+        pub fn GetCurrentThread() -> isize;
+        pub fn SetPriorityClass(hProcess: isize, dwPriorityClass: u32) -> i32;
+        pub fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
     }
+}
 
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(uPeriod: u32) -> u32;
-        fn timeEndPeriod(uPeriod: u32) -> u32;
-    }
+#[cfg(windows)]
+pub struct SptiTransport {
+    label: String,
+    handle: isize,
+    buf: *mut std::ffi::c_void,
+    t0: Instant,
+}
 
-    pub struct HighPriorityGuard {
-        prev_affinity: usize,
-    }
-
-    impl HighPriorityGuard {
-        pub fn enter() -> Self {
-            let prev_affinity = unsafe {
-                let _ = timeBeginPeriod(1);
-                let h = GetCurrentThread();
-                if SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL) == 0 {
-                    let _ = SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
-                }
-                SetThreadAffinityMask(h, 1usize)
-            };
-            Self { prev_affinity }
+#[cfg(windows)]
+impl SptiTransport {
+    pub fn open(drive: &str) -> Result<Self, String> {
+        let clean = drive
+            .trim()
+            .trim_end_matches('\\')
+            .trim_end_matches('/')
+            .trim_end_matches(':')
+            .to_ascii_uppercase();
+        if clean.len() != 1 || !clean.as_bytes()[0].is_ascii_alphabetic() {
+            return Err(format!("Некорректная буква привода: {drive}"));
         }
-    }
-
-    impl Drop for HighPriorityGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let h = GetCurrentThread();
-                if self.prev_affinity != 0 {
-                    let _ = SetThreadAffinityMask(h, self.prev_affinity);
-                }
-                let _ = SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
-                let _ = timeEndPeriod(1);
-            }
-        }
-    }
-
-    pub fn list_optical_drives() -> Vec<String> {
-        let mut out = Vec::new();
-        let mask = unsafe { GetLogicalDrives() };
-        for i in 0..26u8 {
-            if (mask & (1 << i)) == 0 { continue; }
-            let letter = (b'A' + i) as char;
-            let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
-            if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_CDROM {
-                out.push(format!("{letter}:"));
-            }
-        }
-        out
-    }
-
-    pub struct OpticalDrive {
-        handle: Handle,
-        buf: Vec<u8>,
-    }
-
-    impl Drop for OpticalDrive {
-        fn drop(&mut self) {
-            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                unsafe { CloseHandle(self.handle); }
-            }
-        }
-    }
-
-    impl OpticalDrive {
-        pub fn open(drive_letter: &str) -> Result<Self, String> {
-            let letter = drive_letter
-                .chars()
-                .find(|c| c.is_ascii_alphabetic())
-                .ok_or_else(|| "Некорректная буква привода.".to_string())?
-                .to_ascii_uppercase();
-            let path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
-            let handle = unsafe {
-                CreateFileW(
-                    path.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    std::ptr::null_mut(),
-                    OPEN_EXISTING,
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                let err = unsafe { GetLastError() };
-                return Err(format!(
-                    "Не удалось открыть привод {letter}: (Win32 error {err}). Запустите LaserDiscArt от имени администратора и закройте ImgBurn."
-                ));
-            }
-            Ok(Self { handle, buf: vec![0u8; 64 * 1024] })
-        }
-
-        fn scsi_cmd(
-            &mut self,
-            cdb: &[u8],
-            data_in: u8,
-            transfer_len: usize,
-            timeout_s: u32,
-        ) -> Result<Instant, String> {
-            if self.buf.len() < transfer_len {
-                self.buf.resize(transfer_len, 0);
-            }
-            let mut pkt = SptdWithSense {
-                sptd: ScsiPassThroughDirect {
-                    length: std::mem::size_of::<ScsiPassThroughDirect>() as u16,
-                    scsi_status: 0,
-                    path_id: 0,
-                    target_id: 0,
-                    lun: 0,
-                    cdb_length: cdb.len() as u8,
-                    sense_info_length: 32,
-                    data_in,
-                    data_transfer_length: transfer_len as u32,
-                    time_out_value: timeout_s,
-                    data_buffer: if transfer_len > 0 { self.buf.as_mut_ptr() } else { std::ptr::null_mut() },
-                    sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
-                    cdb: [0u8; 16],
-                },
-                sense: [0u8; 32],
-            };
-            pkt.sptd.cdb[..cdb.len()].copy_from_slice(cdb);
-            let mut returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.handle,
-                    IOCTL_SCSI_PASS_THROUGH_DIRECT,
-                    &mut pkt as *mut _ as *mut c_void,
-                    std::mem::size_of::<SptdWithSense>() as u32,
-                    &mut pkt as *mut _ as *mut c_void,
-                    std::mem::size_of::<SptdWithSense>() as u32,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            let t_done = Instant::now();
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                return Err(format!("SCSI IOCTL ошибка (Win32 {err})."));
-            }
-            if pkt.sptd.scsi_status != 0 {
-                let sk = pkt.sense[2] & 0x0F;
-                let asc = pkt.sense[12];
-                let ascq = pkt.sense[13];
-                return Err(format!(
-                    "SCSI status 0x{:02X} (SK=0x{:X} ASC=0x{:02X} ASCQ=0x{:02X})",
-                    pkt.sptd.scsi_status, sk, asc, ascq
-                ));
-            }
-            Ok(t_done)
-        }
-
-        pub fn set_cd_speed(&mut self, read_kbps: u16) {
-            let mut cdb = [0u8; 12];
-            cdb[0] = 0xBB;
-            cdb[2..4].copy_from_slice(&read_kbps.to_be_bytes());
-            cdb[4..6].copy_from_slice(&0xFFFFu16.to_be_bytes());
-            let _ = self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_UNSPECIFIED, 0, 5);
-        }
-
-        pub fn set_streaming_cav(&mut self, read_kbps: u32, end_lba: u32) {
-            let mut desc = [0u8; 28];
-            if read_kbps == 0 {
-                desc[0] = 0x04;
+        let dev_path: Vec<u16> = format!("\\\\.\\{clean}:\0").encode_utf16().collect();
+        let handle = unsafe {
+            win_spti::CreateFileW(
+                dev_path.as_ptr(),
+                win_spti::GENERIC_READ | win_spti::GENERIC_WRITE,
+                win_spti::FILE_SHARE_READ | win_spti::FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                win_spti::OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if handle == win_spti::INVALID_HANDLE_VALUE || handle == 0 {
+            let err = unsafe { win_spti::GetLastError() };
+            let hint = if err == 5 {
+                " (запустите LaserDiscArt от имени администратора)"
             } else {
-                desc[0] = 0x00;
-                desc[8..12].copy_from_slice(&end_lba.to_be_bytes());
-                desc[12..16].copy_from_slice(&read_kbps.to_be_bytes());
-                desc[16..20].copy_from_slice(&1000u32.to_be_bytes());
-                desc[20..24].copy_from_slice(&0xFFFFu32.to_be_bytes());
-                desc[24..28].copy_from_slice(&1000u32.to_be_bytes());
-            }
-            self.buf[..28].copy_from_slice(&desc);
-            let mut cdb = [0u8; 12];
-            cdb[0] = 0xB6;
-            cdb[9..11].copy_from_slice(&28u16.to_be_bytes());
-            let _ = self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_OUT, 28, 5);
-        }
-
-        pub fn read_dvd_physical_info(&mut self) -> Option<PhysicalMediaInfo> {
-            let mut info = PhysicalMediaInfo {
-                media_id: String::new(),
-                data_start_psn: 0x030000,
-                data_end_psn: 0,
-                channel_bit_length_nm: 133.33,
-                nominal_pitch_um: 0.74,
+                ""
             };
-            let mut cdb0 = [0u8; 12];
-            cdb0[0] = 0xAD;
-            cdb0[7] = 0x00;
-            cdb0[8..10].copy_from_slice(&2052u16.to_be_bytes());
-            if self.scsi_cmd(&cdb0, SCSI_IOCTL_DATA_IN, 2052, 8).is_ok() {
-                let pfi = &self.buf[4..2052];
-                let density_byte = pfi[3];
-                let lin_code = (density_byte >> 4) & 0x0F;
-                let pitch_code = density_byte & 0x0F;
-                info.channel_bit_length_nm = match lin_code { 0 => 133.33, 1 => 146.50, _ => 133.33 };
-                info.nominal_pitch_um = match pitch_code { 0 => 0.74, 1 => 0.80, _ => 0.74 };
-                info.data_start_psn = u32::from_be_bytes([0, pfi[5], pfi[6], pfi[7]]);
-                info.data_end_psn = u32::from_be_bytes([0, pfi[9], pfi[10], pfi[11]]);
-            }
-            let mut cdb11 = [0u8; 12];
-            cdb11[0] = 0xAD;
-            cdb11[7] = 0x11;
-            cdb11[8..10].copy_from_slice(&260u16.to_be_bytes());
-            if self.scsi_cmd(&cdb11, SCSI_IOCTL_DATA_IN, 260, 8).is_ok() {
-                let adip = &self.buf[4..260];
-                if adip.len() >= 31 {
-                    let mfg: String = adip[19..27].iter().copied().filter(|&b| b.is_ascii_graphic() || b == b' ').map(|b| b as char).collect();
-                    let mtype: String = adip[27..30].iter().copied().filter(|&b| b.is_ascii_graphic() || b == b' ').map(|b| b as char).collect();
-                    let combined = format!("{} {}", mfg.trim(), mtype.trim()).trim().to_string();
-                    if !combined.is_empty() { info.media_id = combined; }
-                }
-            }
-            Some(info)
+            return Err(format!(
+                "Не удалось открыть привод {clean}: (код Windows {err}){hint}"
+            ));
         }
 
-        pub fn inquiry_model(&mut self) -> String {
-            let cdb = [0x12u8, 0, 0, 0, 36, 0];
-            if self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_IN, 36, 5).is_ok() {
-                let vendor = String::from_utf8_lossy(&self.buf[8..16]).trim().to_string();
-                let prod = String::from_utf8_lossy(&self.buf[16..32]).trim().to_string();
-                return format!("{vendor} {prod}").trim().to_string();
+        let buf = unsafe {
+            win_spti::VirtualAlloc(
+                std::ptr::null_mut(),
+                win_spti::BUFFER_BYTES,
+                win_spti::MEM_COMMIT_RESERVE,
+                win_spti::PAGE_READWRITE,
+            )
+        };
+        if buf.is_null() {
+            unsafe {
+                win_spti::CloseHandle(handle);
             }
-            "Optical Drive".to_string()
+            return Err("Ошибка VirtualAlloc для буфера SPTI".to_string());
         }
 
-        pub fn read_capacity(&mut self) -> Result<usize, String> {
-            let cdb = [0x25u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_IN, 8, 10)?;
-            let last_lba = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-            Ok((last_lba as usize).saturating_add(1))
+        unsafe {
+            let _ = win_spti::SetPriorityClass(
+                win_spti::GetCurrentProcess(),
+                win_spti::HIGH_PRIORITY_CLASS,
+            );
+            let _ = win_spti::SetThreadPriority(
+                win_spti::GetCurrentThread(),
+                win_spti::THREAD_PRIORITY_HIGHEST,
+            );
         }
 
-        pub fn read12_fua(&mut self, lba: usize, blocks: u32) -> Result<Instant, String> {
-            let mut cdb = [0u8; 12];
-            cdb[0] = 0xA8;
-            cdb[1] = 0x08;
-            cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
-            cdb[6..10].copy_from_slice(&blocks.to_be_bytes());
-            self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_IN, (blocks as usize) * 2048, 10)
+        Ok(Self {
+            label: format!("{clean}:"),
+            handle,
+            buf,
+            t0: Instant::now(),
+        })
+    }
+
+    fn execute(&mut self, cdb: &[u8], data_len: usize, timeout_s: u32) -> Result<(u64, Vec<u8>), String> {
+        if cdb.len() > 16 {
+            return Err("CDB превышает 16 байт".to_string());
+        }
+        if data_len > win_spti::BUFFER_BYTES {
+            return Err("Запрос превышает размер буфера SPTI".to_string());
+        }
+
+        let mut req = win_spti::SptdWithSense {
+            sptd: win_spti::ScsiPassThroughDirect {
+                length: std::mem::size_of::<win_spti::ScsiPassThroughDirect>() as u16,
+                scsi_status: 0,
+                path_id: 0,
+                target_id: 0,
+                lun: 0,
+                cdb_length: cdb.len() as u8,
+                sense_info_length: win_spti::SENSE_LEN as u8,
+                data_in: if data_len > 0 {
+                    win_spti::SCSI_IOCTL_DATA_IN
+                } else {
+                    win_spti::SCSI_IOCTL_DATA_UNSPECIFIED
+                },
+                data_transfer_length: data_len as u32,
+                time_out_value: timeout_s,
+                data_buffer: if data_len > 0 {
+                    self.buf
+                } else {
+                    std::ptr::null_mut()
+                },
+                sense_info_offset: (std::mem::size_of::<win_spti::ScsiPassThroughDirect>()
+                    + std::mem::size_of::<u32>()) as u32,
+                cdb: [0u8; 16],
+            },
+            filler: 0,
+            sense: [0u8; win_spti::SENSE_LEN],
+        };
+        for (i, &b) in cdb.iter().enumerate() {
+            req.sptd.cdb[i] = b;
+        }
+
+        let req_size = std::mem::size_of::<win_spti::SptdWithSense>() as u32;
+        let mut returned: u32 = 0;
+
+        let ok = unsafe {
+            win_spti::DeviceIoControl(
+                self.handle,
+                win_spti::IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                (&mut req as *mut win_spti::SptdWithSense) as *mut std::ffi::c_void,
+                req_size,
+                (&mut req as *mut win_spti::SptdWithSense) as *mut std::ffi::c_void,
+                req_size,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let t_done_ns = self.t0.elapsed().as_nanos() as u64;
+
+        if ok == 0 {
+            let err = unsafe { win_spti::GetLastError() };
+            return Err(format!("Ошибка DeviceIoControl (код {err})"));
+        }
+        if req.sptd.scsi_status != 0 {
+            let sk = req.sense[2] & 0x0F;
+            let asc = req.sense[12];
+            let ascq = req.sense[13];
+            return Err(format!(
+                "SCSI ошибка (status=0x{:02X}, SK=0x{:X}, ASC=0x{:02X}, ASCQ=0x{:02X})",
+                req.sptd.scsi_status, sk, asc, ascq
+            ));
+        }
+
+        let mut out = Vec::new();
+        if data_len > 0 {
+            let got = (req.sptd.data_transfer_length as usize).min(data_len);
+            out.resize(got, 0);
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.buf as *const u8, out.as_mut_ptr(), got);
+            }
+        }
+        Ok((t_done_ns, out))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SptiTransport {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.buf.is_null() {
+                win_spti::VirtualFree(self.buf, 0, win_spti::MEM_RELEASE);
+                self.buf = std::ptr::null_mut();
+            }
+            if self.handle != 0 && self.handle != win_spti::INVALID_HANDLE_VALUE {
+                win_spti::CloseHandle(self.handle);
+                self.handle = 0;
+            }
         }
     }
 }
 
-#[cfg(not(windows))]
-pub mod platform {
-    pub fn list_optical_drives() -> Vec<String> {
-        Vec::new()
+#[cfg(windows)]
+impl OpticalTransport for SptiTransport {
+    fn drive_label(&self) -> &str {
+        &self.label
     }
-            }
+
+    fn inquiry(&mut self) -> Result<String, String> {
+        let cdb = [0x12u8, 0, 0, 0, 36, 0];
+        let (_, data) = self.execute(&cdb, 36, 10)?;
+        if data.len() < 32 {
+            return Ok(format!("Optical Drive {}", self.label));
+        }
+        let vendor = String::from_utf8_lossy(&data[8..16]).trim().to_string();
+        let product = String::from_utf8_lossy(&data[16..32]).trim().to_string();
+        Ok(format!("{vendor} {product}").trim().to_string())
+    }
+
+    fn read_capacity(&mut self) -> Result<usize, String> {
+        let cdb = [0x25u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (_, data) = self.execute(&cdb, 8, 15)?;
+        if data.len() < 8 {
+            return Err("READ CAPACITY вернул неполный ответ".to_string());
+        }
+        let last_lba = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        Ok(last_lba + 1)
+    }
+
+    fn set_max_read_speed(&mut self) {
+        let cdb = [0xBBu8, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0];
+        let _ = self.execute(&cdb, 0, 10);
+    }
+
+    fn read_sector_timed(&mut self, lba: u32, fua: bool) -> Result<u64, String> {
+        let flags = if fua { 0x08u8 } else { 0x00u8 };
+        let b = lba.to_be_bytes();
+        let cdb = [0x28u8, flags, b[0], b[1], b[2], b[3], 0, 0, 1, 0];
+        let (t_ns, _) = self.execute(&cdb, 2048, 20)?;
+        Ok(t_ns)
+    }
+}

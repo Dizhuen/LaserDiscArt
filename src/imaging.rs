@@ -1,4 +1,4 @@
-use crate::models::{CalibrationPatternMode, DiscMediaType, DitheringMode, ImageEffects, PreviewMode, RenderSettings};
+use crate::models::{DiscMediaType, DitheringMode, ImageEffects, PreviewMode, RenderSettings};
 use std::sync::Arc;
 
 const BAYER_4X4: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
@@ -165,135 +165,9 @@ pub fn build_tone_grid(layers: &[ImageLayer], grid_size: usize, media_type: Disc
     quantize_and_dither(&gray_255, &mask, grid_size, s.dithering, levels)
 }
 
-/// Universal multi-scale harmonic optical calibration target:
-/// - Exact ~50% optical duty cycle at every radius (optimal DSV & servo tracking on DVD+RW/DVD-R/CD-R)
-/// - 4/12/36/60 phase-locked sectors (odd counts 1/3/9/15 per quadrant -> unbroken cardinal step edges at 0/90/180/270 deg)
-/// - Asymmetric clockwise chirality arrow at 0..24 deg (3 o'clock -> 6 o'clock) to verify non-mirrored orientation
-/// - Contrasting inner/outer guard rings to verify exact radial coverage
+/// Delegates to the clean-slate v10.0 multi-hypothesis chiral calibration pattern generator.
 pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
-    let mut grid = vec![0u8; size * size];
-    let half = (size as f64) * 0.5;
-    let outer_r = s.outer_radius_mm.max(s.inner_radius_mm + 2.0);
-    let inner_r = s.inner_radius_mm;
-    let span = outer_r - inner_r;
-    let mm_per_px = outer_r / half;
-
-    const BAYER4: [[u8; 4]; 4] = [
-        [0, 8, 2, 10],
-        [12, 4, 14, 6],
-        [3, 11, 1, 9],
-        [15, 7, 13, 5],
-    ];
-
-    match s.calibration_pattern {
-        CalibrationPatternMode::CoarsePitchSweep => {
-            // v9.0 Continuous Self-Focusing Stationary-Phase Pitch-Chirp Ruler (m=4):
-            // Sweeps synthetic pitch offset linearly from -half_span at r_in to +half_span at r_out.
-            // Works even when initial error is +/- 500 full turns (concentric rings everywhere else,
-            // opening into 4 unmistakable stationary "cat's eyes" right at u* where eps(u*) = eps_true!).
-            let total_l = if s.channel_bit_length_nm > 1.0 {
-                (s.total_sectors as f64) * 38_688.0 * (s.channel_bit_length_nm * 1e-6)
-            } else {
-                (s.total_sectors as f64 / 75.0) * s.linear_velocity_mm_s.max(100.0)
-            };
-            let avg_pitch = (std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) / total_l.max(1.0)).max(1e-5);
-            let half_span = s.pitch_sweep_span_pct.clamp(0.02, 2.5) / 100.0;
-            let a_c = 2.0 * half_span / span.max(1.0);
-            let b_c = -half_span - a_c * inner_r;
-            let r_in2 = inner_r * inner_r;
-            let coeff = std::f64::consts::PI / avg_pitch;
-            let phi_at = |r: f64| -> f64 {
-                coeff * (0.5 * a_c * r * r + b_c * r - a_c * r_in2 * r.ln() + b_c * r_in2 / r)
-            };
-            let phi0 = phi_at(inner_r);
-
-            for y in 0..size {
-                let dy_mm = (y as f64 - half) * mm_per_px;
-                let row_off = y * size;
-                for x in 0..size {
-                    let dx_mm = (x as f64 - half) * mm_per_px;
-                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
-                    if r < inner_r || r > outer_r {
-                        continue;
-                    }
-                    let phi_chirp = phi_at(r) - phi0;
-                    let th = dy_mm.atan2(dx_mm) - phi_chirp;
-                    // Pure m=4 high-contrast binary sectors (immune to m=1/m=2 rainbow lamp glare)
-                    if (4.0 * th).cos() >= 0.0 {
-                        grid[row_off + x] = 255;
-                    }
-                }
-            }
-        }
-        CalibrationPatternMode::VerificationGrid => {
-            for y in 0..size {
-                let dy_mm = (y as f64 - half) * mm_per_px;
-                let row_off = y * size;
-                for x in 0..size {
-                    let dx_mm = (x as f64 - half) * mm_per_px;
-                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
-                    if r < inner_r || r > outer_r {
-                        continue;
-                    }
-                    let u = ((r - inner_r) / span).clamp(0.0, 1.0);
-                    let ang = dy_mm.atan2(dx_mm).to_degrees().rem_euclid(360.0);
-                    let on_circle = ((u * 10.0) - (u * 10.0).round()).abs() < 0.035;
-                    let on_cardinal = (ang % 90.0) < 2.2 || (ang % 90.0) > 87.8;
-                    let on_spoke10 = (ang % 10.0) < 1.2 || (ang % 10.0) > 8.8;
-                    let val = if on_circle || on_cardinal || on_spoke10 { 255u8 } else { 0u8 };
-                    grid[row_off + x] = val;
-                }
-            }
-        }
-        CalibrationPatternMode::MultiZoneSpokes => {
-            for y in 0..size {
-                let dy_mm = (y as f64 - half) * mm_per_px;
-                let row_off = y * size;
-                for x in 0..size {
-                    let dx_mm = (x as f64 - half) * mm_per_px;
-                    let r = (dx_mm * dx_mm + dy_mm * dy_mm).sqrt();
-                    if r < inner_r || r > outer_r {
-                        continue;
-                    }
-                    let u = ((r - inner_r) / span).clamp(0.0, 1.0);
-                    let mut ang = dy_mm.atan2(dx_mm).to_degrees();
-                    if ang < 0.0 {
-                        ang += 360.0;
-                    }
-
-                    let val: u8 = if u < 0.032 {
-                        let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 };
-                        if (0.004..=0.028).contains(&u) {
-                            let on_shaft = (0.012..=0.020).contains(&u) && (6.0..=18.0).contains(&ang);
-                            let on_head = (18.0..=28.0).contains(&ang)
-                                && (u - 0.016).abs() <= 0.012 * (1.0 - (ang - 18.0) / 10.0);
-                            if on_shaft || on_head {
-                                v ^= 1;
-                            }
-                        }
-                        v
-                    } else if u > 0.962 {
-                        let sector = ((ang / 45.0) as usize).min(7);
-                        let level16 = (sector * 16) / 7;
-                        if level16 > BAYER4[y & 3][x & 3] as usize { 1 } else { 0 }
-                    } else {
-                        let u_band = ((u - 0.032) / 0.930).clamp(0.0, 0.999999);
-                        let band = (u_band * 20.0).floor() as usize;
-                        if (band & 1) == 0 {
-                            if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 }
-                        } else {
-                            if (((ang / 22.5) as usize) & 1) == 0 { 1 } else { 0 }
-                        }
-                    };
-
-                    if val != 0 {
-                        grid[row_off + x] = 255;
-                    }
-                }
-            }
-        }
-    }
-    grid
+    crate::calibration::multihyp::render_calibration_grid(size, s)
 }
 
 #[inline]
