@@ -18,70 +18,118 @@ pub struct SpiralGeometry {
 const LUT_STEPS: usize = 16384;
 const L_LUT_STEPS: usize = 32768;
 
-pub fn eval_phase_spline_deg(knots: &[(f64, f64)], u_in: f64) -> f64 {
-    let n = knots.len();
-    if n == 0 { return 0.0; }
-    if n == 1 { return knots[0].1; }
-    let u = u_in.clamp(0.0, 1.0);
-    if u <= knots[0].0 { return knots[0].1; }
-    if u >= knots[n - 1].0 { return knots[n - 1].1; }
-    if n == 2 {
-        let span = (knots[1].0 - knots[0].0).max(1e-9);
-        let t = (u - knots[0].0) / span;
-        return knots[0].1 + t * (knots[1].1 - knots[0].1);
-    }
+/// Precomputed monotone Fritsch-Carlson PCHIP spline for O(log K) zero-allocation evaluation.
+pub struct PhaseSpline {
+    knots: Vec<(f64, f64)>,
+    h: Vec<f64>,
+    m: Vec<f64>,
+}
 
-    let mut h = Vec::with_capacity(n - 1);
-    let mut delta = Vec::with_capacity(n - 1);
-    for i in 0..(n - 1) {
-        let hi = (knots[i + 1].0 - knots[i].0).max(1e-9);
-        h.push(hi);
-        delta.push((knots[i + 1].1 - knots[i].1) / hi);
-    }
-
-    let mut m = vec![0.0_f64; n];
-    m[0] = delta[0];
-    m[n - 1] = delta[n - 2];
-    for i in 1..(n - 1) {
-        if delta[i - 1] * delta[i] <= 0.0 {
-            m[i] = 0.0;
-        } else {
-            let w1 = 2.0 * h[i] + h[i - 1];
-            let w2 = h[i] + 2.0 * h[i - 1];
-            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+impl PhaseSpline {
+    pub fn new(raw_knots: &[(f64, f64)]) -> Self {
+        if raw_knots.is_empty() {
+            return Self { knots: Vec::new(), h: Vec::new(), m: Vec::new() };
         }
-    }
-    for i in 0..(n - 1) {
-        if delta[i].abs() < 1e-12 {
-            m[i] = 0.0;
-            m[i + 1] = 0.0;
-        } else {
-            let a = m[i] / delta[i];
-            let b = m[i + 1] / delta[i];
-            let s2 = a * a + b * b;
-            if s2 > 9.0 {
-                let tau = 3.0 / s2.sqrt();
-                m[i] = tau * a * delta[i];
-                m[i + 1] = tau * b * delta[i];
+        let mut sorted: Vec<(f64, f64)> = raw_knots
+            .iter()
+            .filter(|&&(u, v)| u.is_finite() && v.is_finite())
+            .map(|&(u, v)| (u.clamp(0.0, 1.0), v))
+            .collect();
+        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut knots: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+        let mut i = 0usize;
+        while i < sorted.len() {
+            let u0 = sorted[i].0;
+            let mut sum_u = u0;
+            let mut sum_v = sorted[i].1;
+            let mut cnt = 1usize;
+            while i + 1 < sorted.len() && (sorted[i + 1].0 - u0) < 1e-6 {
+                i += 1;
+                sum_u += sorted[i].0;
+                sum_v += sorted[i].1;
+                cnt += 1;
+            }
+            knots.push((sum_u / (cnt as f64), sum_v / (cnt as f64)));
+            i += 1;
+        }
+
+        let n = knots.len();
+        if n <= 2 {
+            let h = if n == 2 { vec![(knots[1].0 - knots[0].0).max(1e-9)] } else { Vec::new() };
+            return Self { knots, h, m: Vec::new() };
+        }
+
+        let mut h = Vec::with_capacity(n - 1);
+        let mut delta = Vec::with_capacity(n - 1);
+        for k in 0..(n - 1) {
+            let hk = (knots[k + 1].0 - knots[k].0).max(1e-9);
+            h.push(hk);
+            delta.push((knots[k + 1].1 - knots[k].1) / hk);
+        }
+
+        let mut m = vec![0.0_f64; n];
+        m[0] = delta[0];
+        m[n - 1] = delta[n - 2];
+        for k in 1..(n - 1) {
+            if delta[k - 1] * delta[k] <= 0.0 {
+                m[k] = 0.0;
+            } else {
+                let w1 = 2.0 * h[k] + h[k - 1];
+                let w2 = h[k] + 2.0 * h[k - 1];
+                m[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
             }
         }
+        for k in 0..(n - 1) {
+            if delta[k].abs() < 1e-12 {
+                m[k] = 0.0;
+                m[k + 1] = 0.0;
+            } else {
+                let a = m[k] / delta[k];
+                let b = m[k + 1] / delta[k];
+                let s2 = a * a + b * b;
+                if s2 > 9.0 {
+                    let tau = 3.0 / s2.sqrt();
+                    m[k] = tau * a * delta[k];
+                    m[k + 1] = tau * b * delta[k];
+                }
+            }
+        }
+        Self { knots, h, m }
     }
 
-    let mut lo = 0usize;
-    let mut hi = n - 1;
-    while lo + 1 < hi {
-        let mid = (lo + hi) >> 1;
-        if knots[mid].0 <= u { lo = mid; } else { hi = mid; }
+    #[inline]
+    pub fn eval(&self, u_in: f64) -> f64 {
+        let n = self.knots.len();
+        if n == 0 { return 0.0; }
+        if n == 1 { return self.knots[0].1; }
+        let u = u_in.clamp(0.0, 1.0);
+        if u <= self.knots[0].0 { return self.knots[0].1; }
+        if u >= self.knots[n - 1].0 { return self.knots[n - 1].1; }
+        if n == 2 {
+            let t = (u - self.knots[0].0) / self.h[0];
+            return self.knots[0].1 + t * (self.knots[1].1 - self.knots[0].1);
+        }
+        let mut lo = 0usize;
+        let mut hi = n - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if self.knots[mid].0 <= u { lo = mid; } else { hi = mid; }
+        }
+        let hi_step = self.h[lo];
+        let t = ((u - self.knots[lo].0) / hi_step).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        h00 * self.knots[lo].1 + h10 * hi_step * self.m[lo] + h01 * self.knots[lo + 1].1 + h11 * hi_step * self.m[lo + 1]
     }
-    let hi_step = h[lo];
-    let t = ((u - knots[lo].0) / hi_step).clamp(0.0, 1.0);
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-    let h10 = t3 - 2.0 * t2 + t;
-    let h01 = -2.0 * t3 + 3.0 * t2;
-    let h11 = t3 - t2;
-    h00 * knots[lo].1 + h10 * hi_step * m[lo] + h01 * knots[lo + 1].1 + h11 * hi_step * m[lo + 1]
+}
+
+pub fn eval_phase_spline_deg(knots: &[(f64, f64)], u_in: f64) -> f64 {
+    PhaseSpline::new(knots).eval(u_in)
 }
 
 impl SpiralGeometry {
@@ -117,11 +165,10 @@ impl SpiralGeometry {
         base_pitch_mm *= norm;
 
         if !s.phase_corr_knots.is_empty() {
-            let mut sorted = s.phase_corr_knots.clone();
-            sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let spline = PhaseSpline::new(&s.phase_corr_knots);
             for i in 0..=LUT_STEPS {
                 let u = (i as f64) / (LUT_STEPS as f64);
-                lut_theta[i] += eval_phase_spline_deg(&sorted, u).to_radians();
+                lut_theta[i] += spline.eval(u).to_radians();
             }
         }
 
@@ -169,6 +216,12 @@ impl SpiralGeometry {
         let lo = (pos.floor() as usize).min(LUT_STEPS - 1);
         let t = pos - (lo as f64);
         self.lut_l[lo] + t * (self.lut_l[lo + 1] - self.lut_l[lo])
+    }
+
+    #[inline]
+    pub fn arc_length_at_radius_mm(&self, r_mm: f64) -> f64 {
+        let u = ((r_mm - self.r_in) / (self.r_out - self.r_in).max(1e-6)).clamp(0.0, 1.0);
+        self.arc_length_at_u(u)
     }
 
     #[inline]
