@@ -1,5 +1,15 @@
+#[derive(Debug, Clone, Default)]
+pub struct PhysicalMediaInfo {
+    pub media_id: String,
+    pub data_start_psn: u32,
+    pub data_end_psn: u32,
+    pub channel_bit_length_nm: f64,
+    pub nominal_pitch_um: f64,
+}
+
 #[cfg(windows)]
 pub mod platform {
+    use super::PhysicalMediaInfo;
     use std::ffi::c_void;
     use std::time::Instant;
 
@@ -12,6 +22,7 @@ pub mod platform {
     const OPEN_EXISTING: u32 = 3;
     const DRIVE_CDROM: u32 = 5;
     const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
+    const SCSI_IOCTL_DATA_OUT: u8 = 0;
     const SCSI_IOCTL_DATA_IN: u8 = 1;
     const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
     const THREAD_PRIORITY_NORMAL: i32 = 0;
@@ -68,6 +79,7 @@ pub mod platform {
         fn GetLastError() -> u32;
         fn GetCurrentThread() -> Handle;
         fn SetThreadPriority(hThread: Handle, nPriority: i32) -> i32;
+        fn SetThreadAffinityMask(hThread: Handle, dwThreadAffinityMask: usize) -> usize;
     }
 
     #[link(name = "winmm")]
@@ -76,18 +88,21 @@ pub mod platform {
         fn timeEndPeriod(uPeriod: u32) -> u32;
     }
 
-    pub struct HighPriorityGuard;
+    pub struct HighPriorityGuard {
+        prev_affinity: usize,
+    }
 
     impl HighPriorityGuard {
         pub fn enter() -> Self {
-            unsafe {
+            let prev_affinity = unsafe {
                 let _ = timeBeginPeriod(1);
                 let h = GetCurrentThread();
                 if SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL) == 0 {
                     let _ = SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
                 }
-            }
-            Self
+                SetThreadAffinityMask(h, 1usize)
+            };
+            Self { prev_affinity }
         }
     }
 
@@ -95,6 +110,9 @@ pub mod platform {
         fn drop(&mut self) {
             unsafe {
                 let h = GetCurrentThread();
+                if self.prev_affinity != 0 {
+                    let _ = SetThreadAffinityMask(h, self.prev_affinity);
+                }
                 let _ = SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
                 let _ = timeEndPeriod(1);
             }
@@ -105,9 +123,7 @@ pub mod platform {
         let mut out = Vec::new();
         let mask = unsafe { GetLogicalDrives() };
         for i in 0..26u8 {
-            if (mask & (1 << i)) == 0 {
-                continue;
-            }
+            if (mask & (1 << i)) == 0 { continue; }
             let letter = (b'A' + i) as char;
             let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
             if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_CDROM {
@@ -125,9 +141,7 @@ pub mod platform {
     impl Drop for OpticalDrive {
         fn drop(&mut self) {
             if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.handle);
-                }
+                unsafe { CloseHandle(self.handle); }
             }
         }
     }
@@ -157,10 +171,7 @@ pub mod platform {
                     "Не удалось открыть привод {letter}: (Win32 error {err}). Запустите LaserDiscArt от имени администратора и закройте ImgBurn."
                 ));
             }
-            Ok(Self {
-                handle,
-                buf: vec![0u8; 64 * 1024],
-            })
+            Ok(Self { handle, buf: vec![0u8; 64 * 1024] })
         }
 
         fn scsi_cmd(
@@ -185,11 +196,7 @@ pub mod platform {
                     data_in,
                     data_transfer_length: transfer_len as u32,
                     time_out_value: timeout_s,
-                    data_buffer: if transfer_len > 0 {
-                        self.buf.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    },
+                    data_buffer: if transfer_len > 0 { self.buf.as_mut_ptr() } else { std::ptr::null_mut() },
                     sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
                     cdb: [0u8; 16],
                 },
@@ -228,10 +235,67 @@ pub mod platform {
 
         pub fn set_cd_speed(&mut self, read_kbps: u16) {
             let mut cdb = [0u8; 12];
-            cdb[0] = 0xBB; // SET CD SPEED
+            cdb[0] = 0xBB;
             cdb[2..4].copy_from_slice(&read_kbps.to_be_bytes());
             cdb[4..6].copy_from_slice(&0xFFFFu16.to_be_bytes());
             let _ = self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_UNSPECIFIED, 0, 5);
+        }
+
+        pub fn set_streaming_cav(&mut self, read_kbps: u32, end_lba: u32) {
+            let mut desc = [0u8; 28];
+            if read_kbps == 0 {
+                desc[0] = 0x04;
+            } else {
+                desc[0] = 0x00;
+                desc[8..12].copy_from_slice(&end_lba.to_be_bytes());
+                desc[12..16].copy_from_slice(&read_kbps.to_be_bytes());
+                desc[16..20].copy_from_slice(&1000u32.to_be_bytes());
+                desc[20..24].copy_from_slice(&0xFFFFu32.to_be_bytes());
+                desc[24..28].copy_from_slice(&1000u32.to_be_bytes());
+            }
+            self.buf[..28].copy_from_slice(&desc);
+            let mut cdb = [0u8; 12];
+            cdb[0] = 0xB6;
+            cdb[9..11].copy_from_slice(&28u16.to_be_bytes());
+            let _ = self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_OUT, 28, 5);
+        }
+
+        pub fn read_dvd_physical_info(&mut self) -> Option<PhysicalMediaInfo> {
+            let mut info = PhysicalMediaInfo {
+                media_id: String::new(),
+                data_start_psn: 0x030000,
+                data_end_psn: 0,
+                channel_bit_length_nm: 133.33,
+                nominal_pitch_um: 0.74,
+            };
+            let mut cdb0 = [0u8; 12];
+            cdb0[0] = 0xAD;
+            cdb0[7] = 0x00;
+            cdb0[8..10].copy_from_slice(&2052u16.to_be_bytes());
+            if self.scsi_cmd(&cdb0, SCSI_IOCTL_DATA_IN, 2052, 8).is_ok() {
+                let pfi = &self.buf[4..2052];
+                let density_byte = pfi[3];
+                let lin_code = (density_byte >> 4) & 0x0F;
+                let pitch_code = density_byte & 0x0F;
+                info.channel_bit_length_nm = match lin_code { 0 => 133.33, 1 => 146.50, _ => 133.33 };
+                info.nominal_pitch_um = match pitch_code { 0 => 0.74, 1 => 0.80, _ => 0.74 };
+                info.data_start_psn = u32::from_be_bytes([0, pfi[5], pfi[6], pfi[7]]);
+                info.data_end_psn = u32::from_be_bytes([0, pfi[9], pfi[10], pfi[11]]);
+            }
+            let mut cdb11 = [0u8; 12];
+            cdb11[0] = 0xAD;
+            cdb11[7] = 0x11;
+            cdb11[8..10].copy_from_slice(&260u16.to_be_bytes());
+            if self.scsi_cmd(&cdb11, SCSI_IOCTL_DATA_IN, 260, 8).is_ok() {
+                let adip = &self.buf[4..260];
+                if adip.len() >= 31 {
+                    let mfg: String = adip[19..27].iter().copied().filter(|&b| b.is_ascii_graphic() || b == b' ').map(|b| b as char).collect();
+                    let mtype: String = adip[27..30].iter().copied().filter(|&b| b.is_ascii_graphic() || b == b' ').map(|b| b as char).collect();
+                    let combined = format!("{} {}", mfg.trim(), mtype.trim()).trim().to_string();
+                    if !combined.is_empty() { info.media_id = combined; }
+                }
+            }
+            Some(info)
         }
 
         pub fn inquiry_model(&mut self) -> String {
@@ -253,8 +317,8 @@ pub mod platform {
 
         pub fn read12_fua(&mut self, lba: usize, blocks: u32) -> Result<Instant, String> {
             let mut cdb = [0u8; 12];
-            cdb[0] = 0xA8; // READ(12)
-            cdb[1] = 0x08; // FUA = 1 (bypass drive RAM cache)
+            cdb[0] = 0xA8;
+            cdb[1] = 0x08;
             cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
             cdb[6..10].copy_from_slice(&blocks.to_be_bytes());
             self.scsi_cmd(&cdb, SCSI_IOCTL_DATA_IN, (blocks as usize) * 2048, 10)
@@ -267,4 +331,4 @@ pub mod platform {
     pub fn list_optical_drives() -> Vec<String> {
         Vec::new()
     }
-}
+            }
