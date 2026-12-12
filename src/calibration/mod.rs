@@ -20,7 +20,17 @@ pub fn calibration_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("laserdiscart_calibration.cfg"))
 }
 
-
+pub fn media_profile_path(media_id: &str) -> Option<PathBuf> {
+    let clean: String = media_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    if trimmed.len() < 3 {
+        return None;
+    }
+    Some(calibration_config_path().with_file_name(format!("cal_{trimmed}.cfg")))
+}
 
 pub fn save_calibration_to_path(path: &std::path::Path, res: &CalibrationResult) -> Result<(), String> {
     let knots_str = visual::format_phase_knots(&res.phase_corr_knots);
@@ -77,6 +87,7 @@ pub fn load_calibration_from_path(path: &std::path::Path) -> Option<CalibrationR
 pub fn load_saved_calibration() -> Option<CalibrationResult> {
     load_calibration_from_path(&calibration_config_path())
 }
+
 #[cfg(windows)]
 fn set_stage(p: &Arc<Mutex<CalibrationProgress>>, frac: f32, msg: impl Into<String>) {
     if let Ok(mut g) = p.lock() {
@@ -106,16 +117,17 @@ pub fn run_auto_calibration(
     use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
     use scsi::platform::{HighPriorityGuard, OpticalDrive};
     use solver::{
-        combine_bidirectional_phase, disambiguate_period_harmonic, extract_burst_phase,
-        extract_validated_phase_spline, percentile, predict_next_safe_lba, solve_full_poly_lm,
-        solve_full_poly_lm_warm, solve_stage1_coherence, unwrap_and_fit_uv, PhaseObs,
-        NOMINAL_B_MM, NOMINAL_B_NM, SEC_MM_NOM,
+        disambiguate_period_harmonic, eliminate_dual_rpm_latency, extract_burst_phase,
+        extract_validated_phase_spline, fit_local_station_sectors_per_rev, percentile,
+        predict_next_safe_lba, solve_full_poly_lm, solve_full_poly_lm_warm,
+        solve_local_frequency_profile, solve_stage1_coherence, unwrap_and_fit_uv,
+        LocalStationFreq, PhaseObs, NOMINAL_B_MM, NOMINAL_B_NM, SEC_MM_NOM,
     };
     use std::time::Instant;
 
     let _prio_guard = HighPriorityGuard::enter();
     let t_epoch = Instant::now();
-    let mut diag_log = String::with_capacity(4096);
+    let mut diag_log = String::with_capacity(6144);
 
     set_stage(progress, 0.02, format!("Открытие привода {drive_letter}..."));
     let mut drv = OpticalDrive::open(drive_letter)?;
@@ -125,15 +137,20 @@ pub fn run_auto_calibration(
         .as_ref()
         .map(|p| p.data_end_psn.saturating_sub(p.data_start_psn).saturating_add(1) as usize)
         .unwrap_or(0);
-    let media_tag = phys_info
+    let raw_media_id = phys_info
         .as_ref()
-        .map(|p| format!(" • {}", p.media_id))
+        .map(|p| p.media_id.clone())
         .unwrap_or_default();
+    let media_tag = if raw_media_id.is_empty() {
+        String::new()
+    } else {
+        format!(" • {raw_media_id}")
+    };
     let total_sectors = match drv.read_capacity() {
         Ok(c) if c > 200_000 => c,
         _ => if phys_sectors > 200_000 { phys_sectors } else { fallback_sectors.max(2_295_104) },
     };
-    diag_log.push_str(&format!("Drive: {model}{media_tag}\nTotal sectors: {total_sectors}\n"));
+    diag_log.push_str(&format!("LaserDiscArt v7.0 Auto-Calibration\nDrive: {model}{media_tag}\nTotal sectors: {total_sectors}\n"));
 
     drv.set_streaming_cav(0, total_sectors as u32);
     drv.set_cd_speed(0xFFFF);
@@ -302,6 +319,8 @@ pub fn run_auto_calibration(
     let mut best_speed = 0xFFFFu16;
     let mut best_speed_lbl = "MAX";
     let mut best_flatness = f64::INFINITY;
+    let mut best_med_period = 0.016_f64;
+    let mut cav_speed_profiles: Vec<(u16, &str, f64, f64)> = Vec::new();
 
     for (si, &(spd, lbl)) in speed_candidates.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -310,7 +329,7 @@ pub fn run_auto_calibration(
         set_stage(
             progress,
             0.06 + 0.08 * (si as f32 / speed_candidates.len() as f32),
-            format!("Автоподбор идеальной CAV-скорости ({}/{}: {lbl})...", si + 1, speed_candidates.len()),
+            format!("Автоподбор CAV-скоростей ({}/{}: {lbl})...", si + 1, speed_candidates.len()),
         );
         drv.set_streaming_cav(if spd == 0xFFFF { 0 } else { spd as u32 }, total_sectors as u32);
         drv.set_cd_speed(spd);
@@ -327,21 +346,32 @@ pub fn run_auto_calibration(
                 "Speed {lbl} ({spd} KB/s): T=[{:.5}, {:.5}, {:.5}]s ({:.0} RPM), flatness={:.4}%\n",
                 ps[0], ps[1], ps[2], 60.0 / med, flat * 100.0
             ));
+            if flat < 0.0045 {
+                cav_speed_profiles.push((spd, lbl, med, flat));
+            }
             if flat < best_flatness {
                 best_flatness = flat;
                 best_speed = spd;
                 best_speed_lbl = lbl;
-            }
-            if flat < 0.0018 {
-                break;
+                best_med_period = med;
             }
         }
     }
+
+    let alt_cav_speed: Option<(u16, &str, f64)> = cav_speed_profiles
+        .iter()
+        .filter(|&&(spd, _, med, _)| {
+            spd != best_speed && (med - best_med_period).abs() / med.max(best_med_period) >= 0.14
+        })
+        .min_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|&(spd, lbl, med, _)| (spd, lbl, med));
+
     drv.set_streaming_cav(if best_speed == 0xFFFF { 0 } else { best_speed as u32 }, total_sectors as u32);
     drv.set_cd_speed(best_speed);
     diag_log.push_str(&format!(
-        "Selected speed: {best_speed_lbl} ({best_speed} KB/s), flatness={:.4}%\n",
-        best_flatness * 100.0
+        "Selected speed: {best_speed_lbl} ({best_speed} KB/s), flatness={:.4}%, alt_dual_rpm={:?}\n",
+        best_flatness * 100.0,
+        alt_cav_speed.map(|x| x.1)
     ));
 
     let measure_phase_burst_once = |drv: &mut OpticalDrive,
@@ -418,8 +448,8 @@ pub fn run_auto_calibration(
         }
         set_stage(
             progress,
-            0.08 + 0.10 * (idx as f32 / 5.0),
-            format!("Анализ профиля скорости шпинделя ({}/5, LBA {})...", idx + 1, lba),
+            0.14 + 0.06 * (idx as f32 / 5.0),
+            format!("Анализ профиля шпинделя ({}/5, LBA {})...", idx + 1, lba),
         );
         if let Ok((p, tw)) = measure_true_period(&mut drv, lba, &mut fua_honored, cancel) {
             probe_pts.push((lba, p, tw));
@@ -466,18 +496,21 @@ pub fn run_auto_calibration(
     }
 
     let ecc_offset = 16usize;
-    let mut obs: Vec<PhaseObs> = Vec::with_capacity(128);
+    let mut obs: Vec<PhaseObs> = Vec::with_capacity(192);
+    let mut local_stations: Vec<LocalStationFreq> = Vec::with_capacity(14);
 
-    let short_deltas = [32usize, 96, 256, 768, 2048];
-    let num_boot_zones = 6usize;
+    // Stage 1 (v7.0): 12 local differential stations across the disc (dn <= 4096, dr < 0.08 mm)
+    // Zero PLL latency bias, works identically on CAV, P-CAV, Z-CLV, and CLV, immune to cycle slips.
+    let local_deltas = [32usize, 96, 256, 768, 2048, 4096];
+    let num_local_zones = 12usize;
     let mut zone_t_map: Vec<(usize, f64)> = Vec::new();
     let mut cur_t = res_end.map(|x| x.0).unwrap_or(cp_med);
 
-    for zi in 0..num_boot_zones {
+    for zi in 0..num_local_zones {
         if cancel.load(Ordering::Relaxed) {
             return Err("Калибровка отменена.".to_string());
         }
-        let frac = (zi as f64) * (0.96 / ((num_boot_zones - 1) as f64));
+        let frac = (zi as f64) * (0.96 / ((num_local_zones - 1) as f64));
         let z = align16(n_start + (((n_end - n_start) as f64) * frac) as usize);
         let mut p_approx = if is_full_cav {
             cur_t
@@ -488,7 +521,8 @@ pub fn run_auto_calibration(
         };
         zone_t_map.push((z, p_approx));
 
-        for (di, &dn) in short_deltas.iter().enumerate() {
+        let mut st_pairs: Vec<(usize, f64, f64)> = Vec::with_capacity(local_deltas.len());
+        for (di, &dn) in local_deltas.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Калибровка отменена.".to_string());
             }
@@ -496,19 +530,21 @@ pub fn run_auto_calibration(
             if b >= max_readable.saturating_sub(32) {
                 continue;
             }
-            let prog = 0.20 + 0.30 * ((zi * short_deltas.len() + di) as f32 / (num_boot_zones * short_deltas.len()) as f32);
+            let prog = 0.20 + 0.34 * ((zi * local_deltas.len() + di) as f32 / (num_local_zones * local_deltas.len()) as f32);
             set_stage(
                 progress,
                 prog,
                 format!(
-                    "Этап 1/3 • Базовая сетка (зона {}/{}, dN={}, {:.0} об/мин)...",
+                    "Этап 1/3 • Локальный профиль Ω(n) v7.0 (станция {}/{}, dN={}, {:.0} об/мин)...",
                     zi + 1,
-                    num_boot_zones,
+                    num_local_zones,
                     dn,
                     60.0 / p_approx
                 ),
             );
             if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, p_approx, 14, fua_honored) {
+                let actual_dn = b.saturating_sub(z);
+                st_pairs.push((actual_dn, phi, sigma));
                 obs.push(PhaseObs {
                     na: z + ecc_offset,
                     nb: b + ecc_offset,
@@ -521,20 +557,43 @@ pub fn run_auto_calibration(
                 }
             }
         }
+        if let Some(st) = fit_local_station_sectors_per_rev(z + ecc_offset, &st_pairs) {
+            diag_log.push_str(&format!(
+                "Local station LBA {}: S={:.5} +/- {:.5} sec/rev\n",
+                st.lba, st.sectors_per_rev, st.sigma_spr
+            ));
+            local_stations.push(st);
+        }
     }
 
-    set_stage(progress, 0.52, "Этап 2/3 • Глобальный поиск когерентности...");
-    let (mut u, mut v) = solve_stage1_coherence(&obs)?;
+    set_stage(progress, 0.55, "Этап 2/3 • Бессрывный расчёт профиля S(n)...");
     let cov_frac = (max_readable as f64) / (total_sectors as f64);
-
-    let (r_in, r_out, p1, p2, p3, rms_deg, inliers, speed_mode) = if is_full_cav {
-        let r_in_0 = u * NOMINAL_B_MM;
-        let pitch_mm_0 = v * NOMINAL_B_MM;
+    let local_poly_order = if local_stations.len() >= 10 && cov_frac >= 0.70 { 2 } else { 0 };
+    let local_warm = solve_local_frequency_profile(&local_stations, total_sectors, local_poly_order);
+    let (mut u, mut v) = if let Some(lp) = local_warm {
+        diag_log.push_str(&format!(
+            "Local profile warm-start: r_in={:.5}, r_out={:.5}, p1={:.7}, p2={:.7}\n",
+            lp[0], lp[1], lp[2], lp[3]
+        ));
+        let u0 = lp[0] / NOMINAL_B_MM;
         let total_len = (total_sectors as f64) * SEC_MM_NOM;
-        let r_out_0 = (r_in_0 * r_in_0 + (pitch_mm_0 * total_len) / std::f64::consts::PI).sqrt();
-        let mut live_params = [r_in_0, r_out_0, 0.0, 0.0, 0.0];
+        let pitch_mm = std::f64::consts::PI * (lp[1] * lp[1] - lp[0] * lp[0]) / total_len;
+        (u0, pitch_mm / NOMINAL_B_MM)
+    } else {
+        solve_stage1_coherence(&obs)?
+    };
 
-        let mut dn = 3072usize;
+    let (r_in, r_out, p1, p2, p3, _rms_deg, inliers, speed_mode) = if is_full_cav {
+        let mut live_params = local_warm.unwrap_or_else(|| {
+            let r_in_0 = u * NOMINAL_B_MM;
+            let pitch_mm_0 = v * NOMINAL_B_MM;
+            let total_len = (total_sectors as f64) * SEC_MM_NOM;
+            let r_out_0 = (r_in_0 * r_in_0 + (pitch_mm_0 * total_len) / std::f64::consts::PI).sqrt();
+            [r_in_0, r_out_0, 0.0, 0.0, 0.0]
+        });
+
+        // Stage 2: Overlapping medium-baseline chain + Fisher-gated progression (zero cycle slip)
+        let mut dn = 6144usize;
         let mut step_k = 0usize;
         while n_start + dn < n_end {
             if cancel.load(Ordering::Relaxed) {
@@ -543,7 +602,7 @@ pub fn run_auto_calibration(
             let b = align16(n_start + dn);
             set_stage(
                 progress,
-                0.54 + 0.16 * ((step_k as f32) / 14.0).min(1.0),
+                0.56 + 0.14 * ((step_k as f32) / 12.0).min(1.0),
                 format!("Этап 2/3 • Прогрессивный захват фазы RTK (dN={dn})..."),
             );
             if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 18, fua_honored) {
@@ -554,67 +613,73 @@ pub fn run_auto_calibration(
                     phi,
                     sigma,
                 });
-                let live_order = if dn < 100_000 { 0 } else if dn < 350_000 { 1 } else if dn < 800_000 { 2 } else { 3 };
+                let live_order = if dn < 120_000 { 0 } else if dn < 400_000 { 1 } else if dn < 850_000 { 2 } else { 3 };
                 let (ri, ro, c1, c2, c3, _, _) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, live_order);
                 live_params = [ri, ro, c1, c2, c3];
             }
-            let next_order = if dn < 100_000 { 0 } else if dn < 350_000 { 1 } else if dn < 800_000 { 2 } else { 3 };
+            let next_order = if dn < 120_000 { 0 } else if dn < 400_000 { 1 } else if dn < 850_000 { 2 } else { 3 };
             let next_b = predict_next_safe_lba(&obs, total_sectors, &live_params, next_order, n_start, b, n_end);
-            dn = next_b.saturating_sub(n_start).max(dn + 1024);
+            dn = next_b.saturating_sub(n_start).max(dn + 2048);
             step_k += 1;
         }
 
-        for i in 1..=24usize {
+        // Stage 3: Overlapping chain anchors (medium-range pairs avoid full-stroke PLL jump!)
+        let chain_n = 16usize;
+        let chain_lbas: Vec<usize> = (0..=chain_n)
+            .map(|i| align16(n_start + (((n_end - n_start) as f64) * (i as f64 / chain_n as f64)) as usize))
+            .collect();
+        let mut speed1_anchors: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+        for i in 0..chain_n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Калибровка отменена.".to_string());
             }
-            let b = align16(n_start + (((n_end - n_start) as f64) * (i as f64 / 24.0)) as usize);
+            let a = chain_lbas[i];
+            let b = chain_lbas[i + 1];
             set_stage(
                 progress,
-                0.70 + 0.15 * (i as f32 / 24.0),
-                format!("Этап 3/3 • Внутренние RTK-якоря ({i}/24, LBA {b})..."),
+                0.70 + 0.14 * (i as f32 / chain_n as f32),
+                format!("Этап 3/3 • Цепочка средних баз ({}/{}, LBA {}→{})...", i + 1, chain_n, a, b),
             );
-            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 20, fua_honored) {
+            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, a, b, cur_t, 20, fua_honored) {
                 cur_t = tf;
-                obs.push(PhaseObs {
-                    na: n_start + ecc_offset,
-                    nb: b + ecc_offset,
-                    phi,
-                    sigma,
-                });
+                obs.push(PhaseObs { na: a + ecc_offset, nb: b + ecc_offset, phi, sigma });
+                if i % 4 == 0 {
+                    speed1_anchors.push((a, b, phi, sigma, tf));
+                }
             }
         }
 
-        for i in 1..=12usize {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Калибровка отменена.".to_string());
-            }
-            let a = align16(n_start + (((n_end - n_start) as f64) * (i as f64 / 13.0)) as usize);
-            set_stage(
-                progress,
-                0.85 + 0.07 * (i as f32 / 12.0),
-                format!("Этап 3/3 • Внешние перекрёстные RTK-якоря ({i}/12, LBA {a})..."),
-            );
-            if let Some((phi_ab, sig_ab, tf)) = measure_phase_burst(&mut drv, a, n_end, cur_t, 20, fua_honored) {
-                cur_t = tf;
-                let (phi, sigma) = if i % 2 == 0 {
-                    if let Some((phi_ba, sig_ba, tf2)) = measure_phase_burst(&mut drv, n_end, a, cur_t, 16, fua_honored) {
-                        cur_t = tf2;
-                        let (phi_sym, sig_comb, _) = combine_bidirectional_phase(phi_ab, sig_ab, phi_ba, sig_ba);
-                        (phi_sym, sig_comb)
-                    } else {
-                        (phi_ab, sig_ab)
+        // Optional Dual-RPM Latency Elimination pass if a second stable CAV speed exists
+        let mut dual_rpm_used = false;
+        if let Some((spd2, lbl2, mut t2_cur)) = alt_cav_speed {
+            set_stage(progress, 0.86, format!("Этап 3/3 • Dual-RPM компенсация задержки ({lbl2})..."));
+            drv.set_streaming_cav(if spd2 == 0xFFFF { 0 } else { spd2 as u32 }, total_sectors as u32);
+            drv.set_cd_speed(spd2);
+            let mut dual_count = 0usize;
+            for &(a, b, phi1, sig1, t1) in &speed1_anchors {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Калибровка отменена.".to_string());
+                }
+                if let Some((phi2, sig2, tf2)) = measure_phase_burst(&mut drv, a, b, t2_cur, 18, fua_honored) {
+                    t2_cur = tf2;
+                    if let Some((phi_g, sig_g, dl_ms)) = eliminate_dual_rpm_latency(phi1, sig1, t1, phi2, sig2, tf2) {
+                        diag_log.push_str(&format!(
+                            "Dual-RPM LBA {a}->{b}: dL={dl_ms:+.3} ms, sig_geom={:.2} deg\n",
+                            sig_g.to_degrees()
+                        ));
+                        obs.push(PhaseObs {
+                            na: a + ecc_offset,
+                            nb: b + ecc_offset,
+                            phi: phi_g,
+                            sigma: sig_g,
+                        });
+                        dual_count += 1;
                     }
-                } else {
-                    (phi_ab, sig_ab)
-                };
-                obs.push(PhaseObs {
-                    na: a + ecc_offset,
-                    nb: n_end + ecc_offset,
-                    phi,
-                    sigma,
-                });
+                }
             }
+            dual_rpm_used = dual_count >= 2;
+            drv.set_streaming_cav(if best_speed == 0xFFFF { 0 } else { best_speed as u32 }, total_sectors as u32);
+            drv.set_cd_speed(best_speed);
         }
 
         set_stage(progress, 0.94, "Точная оптимизация Levenberg-Marquardt (r_in, r_out, p1..p3)...");
@@ -626,10 +691,11 @@ pub fn run_auto_calibration(
             0
         };
         let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, poly_order);
-        let tag = if fua_honored {
-            format!("CAV v6.0 Magnum RTK ({best_speed_lbl})")
-        } else {
-            format!("CAV v6.0 Magnum RTK • Cache-Bypass ({best_speed_lbl})")
+        let tag = match (fua_honored, dual_rpm_used) {
+            (true, true) => format!("CAV v7.0 Dual-RPM ({best_speed_lbl})"),
+            (true, false) => format!("CAV v7.0 Local+Chain ({best_speed_lbl})"),
+            (false, true) => format!("CAV v7.0 Dual-RPM Cache-Bypass ({best_speed_lbl})"),
+            (false, false) => format!("CAV v7.0 Local+Chain Cache-Bypass ({best_speed_lbl})"),
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     } else {
@@ -641,7 +707,7 @@ pub fn run_auto_calibration(
             let mut t_live = measure_true_period(&mut drv, s_start, &mut fua_honored, cancel)
                 .map(|x| x.0)
                 .unwrap_or(t_span);
-            let mut dn = 3072usize;
+            let mut dn = 6144usize;
             while s_start + dn < s_end {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Калибровка отменена.".to_string());
@@ -649,7 +715,7 @@ pub fn run_auto_calibration(
                 let b = align16(s_start + dn);
                 set_stage(
                     progress,
-                    0.54 + 0.14 * ((si + 1) as f32 / cav_spans.len().max(1) as f32),
+                    0.56 + 0.24 * ((si + 1) as f32 / cav_spans.len().max(1) as f32),
                     format!("Этап 2/3 • Захват фазы CAV-сегмента (dN={dn})..."),
                 );
                 if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 18, fua_honored) {
@@ -665,94 +731,37 @@ pub fn run_auto_calibration(
                     v = nv;
                 }
                 let next_dn = (((dn as f64) * 1.6) as usize / 16) * 16;
-                dn = next_dn.max(dn + 1024);
-            }
-            for i in 1..=12usize {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Калибровка отменена.".to_string());
-                }
-                let b = align16(s_start + ((span_len as f64) * (i as f64 / 12.0)) as usize);
-                if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 18, fua_honored) {
-                    t_live = tf;
-                    obs.push(PhaseObs {
-                        na: s_start + ecc_offset,
-                        nb: b + ecc_offset,
-                        phi,
-                        sigma,
-                    });
-                }
+                dn = next_dn.max(dn + 2048);
             }
         }
 
-        let num_clv_zones = 12usize;
-        for zi in 0..num_clv_zones {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Калибровка отменена.".to_string());
-            }
-            let frac = (zi as f64) * (0.94 / ((num_clv_zones - 1) as f64));
-            let z = align16(n_start + (((n_end - n_start) as f64) * frac) as usize);
-            let in_cav = cav_spans
-                .iter()
-                .any(|&(sa, sb, _)| z >= sa && z + 20_000 <= sb);
-            if in_cav {
-                continue;
-            }
-            let mut t_z = zone_t_map
-                .iter()
-                .find(|&&(zl, _)| zl.abs_diff(z) < 4096)
-                .map(|&(_, tz)| tz)
-                .or_else(|| measure_true_period(&mut drv, z, &mut fua_honored, cancel).ok().map(|x| x.0))
-                .unwrap_or(cp_med);
-
-            for &dn in &[3072usize, 6144, 12288, 24576, 49152] {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Калибровка отменена.".to_string());
-                }
-                let b = align16(z + dn);
-                if b >= max_readable.saturating_sub(32) {
-                    break;
-                }
-                set_stage(
-                    progress,
-                    0.68 + 0.24 * (zi as f32 / num_clv_zones as f32),
-                    format!("Этап 3/3 • Многомасштабный CLV-захват (зона {}/{}, dN={dn})...", zi + 1, num_clv_zones),
-                );
-                let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, t_z, 18, fua_honored) else {
-                    break;
-                };
-                t_z = tf;
-                obs.push(PhaseObs {
-                    na: z + ecc_offset,
-                    nb: b + ecc_offset,
-                    phi,
-                    sigma,
-                });
-                let (nu, nv) = unwrap_and_fit_uv(&obs, u, v);
-                u = nu;
-                v = nv;
-            }
-        }
-
-        set_stage(progress, 0.94, "Точная оптимизация Levenberg-Marquardt (r_in, r_out, p1..p3)...");
+        set_stage(progress, 0.92, "Точная оптимизация Levenberg-Marquardt по локальным станциям...");
         let long_cnt = obs
             .iter()
-            .filter(|o| o.nb.saturating_sub(o.na) >= 30_000)
+            .filter(|o| o.nb.saturating_sub(o.na) >= 24_000)
             .count();
         let poly_order = if long_cnt >= 6 {
             if cov_frac >= 0.75 { 3 } else { 2 }
+        } else if local_stations.len() >= 10 {
+            2
         } else {
             0
         };
-        let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm(&obs, total_sectors, u, v, poly_order);
-        let tag = if !cav_spans.is_empty() {
-            format!("P-CAV/Z-CLV v6.0 Magnum Hybrid ({best_speed_lbl})")
+        let (ri, ro, c1, c2, c3, rms, inl) = if let Some(lp) = local_warm {
+            solve_full_poly_lm_warm(&obs, total_sectors, lp, poly_order)
         } else {
-            format!("CLV v6.0 Magnum Multi-Scale ({best_speed_lbl})")
+            solve_full_poly_lm(&obs, total_sectors, u, v, poly_order)
+        };
+        let tag = if !cav_spans.is_empty() {
+            format!("P-CAV/Z-CLV v7.0 Local-Ω ({best_speed_lbl})")
+        } else {
+            format!("CLV v7.0 Local-Ω ({best_speed_lbl})")
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     };
 
-    let (phase_corr_knots, final_rms_deg, loocv_rms_deg) = extract_validated_phase_spline(&obs, total_sectors, &[r_in, r_out, p1, p2, p3]);
+    let (phase_corr_knots, final_rms_deg, loocv_rms_deg) =
+        extract_validated_phase_spline(&obs, total_sectors, &[r_in, r_out, p1, p2, p3]);
     let rms_deg = final_rms_deg;
 
     let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
@@ -769,8 +778,8 @@ pub fn run_auto_calibration(
     let avg_rpm = if cp_med > 0.0 { 60.0 / cp_med } else { 0.0 };
 
     diag_log.push_str(&format!(
-        "Mode: {speed_mode}\nResult: r_in={r_in:.6} mm, r_out={r_out:.6} mm, pitch={pitch_um:.6} um\np1={p1:.8}, p2={p2:.8}, p3={p3:.8}\nInliers: {inliers}/{}\nResidual RMS: {rms_deg:.4} deg (LOOCV: {loocv_rms_deg:.4} deg, spline knots: {})\n",
-        obs.len(), phase_corr_knots.len()
+        "Mode: {speed_mode}\nResult: r_in={r_in:.6} mm, r_out={r_out:.6} mm, pitch={pitch_um:.6} um\np1={p1:.8}, p2={p2:.8}, p3={p3:.8}\nLocal stations: {}, Inliers: {inliers}/{}\nResidual RMS: {rms_deg:.4} deg (LOOCV: {loocv_rms_deg:.4} deg, spline knots: {})\n",
+        local_stations.len(), obs.len(), phase_corr_knots.len()
     ));
     let report_path = calibration_config_path().with_file_name("laserdiscart_calibration_report.txt");
     let _ = std::fs::write(&report_path, &diag_log);
@@ -781,8 +790,7 @@ pub fn run_auto_calibration(
         ));
     }
 
-    set_stage(progress, 1.0, "Калибровка v6.0 Magnum успешно завершена!");
-    Ok(CalibrationResult {
+    let cal_res = CalibrationResult {
         drive_model: format!("{model}{media_tag} [{speed_mode}]"),
         rpm: avg_rpm,
         steps_used: inliers,
@@ -795,5 +803,11 @@ pub fn run_auto_calibration(
         pitch_cubic: p3,
         residual_rms_deg: rms_deg,
         phase_corr_knots,
-    })
+    };
+    if let Some(mp) = media_profile_path(&raw_media_id) {
+        let _ = save_calibration_to_path(&mp, &cal_res);
+    }
+
+    set_stage(progress, 1.0, "Калибровка v7.0 успешно завершена!");
+    Ok(cal_res)
 }
