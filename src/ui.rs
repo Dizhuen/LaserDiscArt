@@ -74,6 +74,10 @@ impl LaserDiscApp {
         if let Some(saved) = load_saved_calibration() {
             settings.inner_radius_mm = saved.inner_radius_mm;
             settings.outer_radius_mm = saved.outer_radius_mm;
+            if saved.total_sectors >= 200_000 {
+                settings.total_sectors = saved.total_sectors;
+                settings.usable_sectors = saved.total_sectors;
+            }
             settings.channel_bit_length_nm = 133.33;
             settings.pitch_linear = saved.pitch_linear;
             settings.pitch_quadratic = saved.pitch_quadratic;
@@ -303,6 +307,10 @@ impl eframe::App for LaserDiscApp {
                 Ok(cal) => {
                     self.settings.inner_radius_mm = cal.inner_radius_mm;
                     self.settings.outer_radius_mm = cal.outer_radius_mm;
+                    if cal.total_sectors >= 200_000 {
+                        self.settings.total_sectors = cal.total_sectors;
+                        self.settings.usable_sectors = cal.total_sectors;
+                    }
                     self.settings.channel_bit_length_nm = 133.33;
                     self.settings.pitch_linear = cal.pitch_linear;
                     self.settings.pitch_quadratic = cal.pitch_quadratic;
@@ -586,7 +594,7 @@ impl eframe::App for LaserDiscApp {
                 ui.strong("6. Экспорт образа для ImgBurn");
                 changed |= ui.add(egui::Slider::new(&mut self.settings.coverage_percent, 15.0..=100.0).text("Охват диска (%)")).changed();
                 if is_dvd {
-                    ui.checkbox(&mut self.settings.use_dsv_bridge, "DVD: защита читаемости DSV (мост 0x9B)");
+                    ui.checkbox(&mut self.settings.use_dsv_bridge, "DVD: защита читаемости DSV (0x24/0x55)");
                     ui.checkbox(&mut self.settings.include_iso9660, "DVD: заголовок ISO9660 (метка тома)");
                     ui.horizontal(|ui| { ui.label("Метка:"); ui.text_edit_singleline(&mut self.settings.volume_label); });
                 } else {
