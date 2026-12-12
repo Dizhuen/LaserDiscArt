@@ -105,12 +105,14 @@ pub fn run_auto_calibration(
     use scsi::platform::{HighPriorityGuard, OpticalDrive};
     use solver::{
         disambiguate_period_harmonic, extract_burst_phase, percentile, solve_full_poly_lm,
-        solve_stage1_coherence, unwrap_and_fit_uv, PhaseObs, NOMINAL_B_NM,
+        solve_full_poly_lm_warm, solve_stage1_coherence, unwrap_and_fit_uv, PhaseObs,
+        NOMINAL_B_MM, NOMINAL_B_NM, SEC_MM_NOM,
     };
     use std::time::Instant;
 
     let _prio_guard = HighPriorityGuard::enter();
     let t_epoch = Instant::now();
+    let mut diag_log = String::with_capacity(4096);
 
     set_stage(progress, 0.02, format!("Открытие привода {drive_letter}..."));
     let mut drv = OpticalDrive::open(drive_letter)?;
@@ -119,12 +121,13 @@ pub fn run_auto_calibration(
         Ok(c) if c > 200_000 => c,
         _ => fallback_sectors.max(2_295_104),
     };
+    diag_log.push_str(&format!("Drive: {model}\nTotal sectors: {total_sectors}\n"));
 
     drv.set_cd_speed(0xFFFF);
 
     set_stage(progress, 0.04, "Поиск записанной области на диске...");
     let mut max_readable = 0usize;
-    for pct in [98usize, 94, 90, 85, 78, 70, 62, 54, 46, 38, 30, 22, 15] {
+    for pct in [99usize, 97, 94, 90, 85, 78, 70, 62, 54, 46, 38, 30, 22, 15] {
         let probe = (((total_sectors * pct) / 100) / 16) * 16;
         if probe >= 160_000 && drv.read12_fua(probe, 1).is_ok() {
             max_readable = probe;
@@ -175,6 +178,7 @@ pub fn run_auto_calibration(
             .min(t2.duration_since(t1).as_secs_f64());
         fua_honored = dt_min >= 0.0035;
     }
+    diag_log.push_str(&format!("FUA honored: {fua_honored}\nReadable range: {n_start}..{n_end}\n"));
 
     let read_sec = |drv: &mut OpticalDrive, lba: usize| -> Result<f64, String> {
         let inst = drv.read12_fua(lba, 1)?;
@@ -207,14 +211,14 @@ pub fn run_auto_calibration(
                 *fua_ok = false;
                 continue;
             }
-            if attempt > 0 && (med - prev_med).abs() / med < 0.004 {
+            if attempt > 0 && (med - prev_med).abs() / med < 0.003 {
                 break;
             }
             prev_med = med;
         }
 
-        let mut ts = Vec::with_capacity(18);
-        for _ in 0..18 {
+        let mut ts = Vec::with_capacity(20);
+        for _ in 0..20 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Калибровка отменена.".to_string());
             }
@@ -231,7 +235,7 @@ pub fn run_auto_calibration(
         let near: Vec<f64> = dts
             .iter()
             .copied()
-            .filter(|&d| (d - q25).abs() <= 0.15 * q25)
+            .filter(|&d| (d - q25).abs() <= 0.12 * q25)
             .collect();
         let t_base = if near.len() >= 3 {
             percentile(&near, 50.0)
@@ -269,20 +273,76 @@ pub fn run_auto_calibration(
         Ok((t_true, t_wall))
     };
 
-    let measure_phase_burst = |drv: &mut OpticalDrive,
-                               a_lba: usize,
-                               b_lba: usize,
-                               period_s: f64,
-                               cycles: usize,
-                               fua_ok: bool|
+    let speed_candidates: [(u16, &str); 4] = [
+        (0xFFFF, "MAX"),
+        (11080, "8x"),
+        (5540, "4x"),
+        (3324, "2.4x"),
+    ];
+    let scan_lbas = [
+        n_start,
+        align16(n_start + (n_end - n_start) / 2),
+        n_end,
+    ];
+    let mut best_speed = 0xFFFFu16;
+    let mut best_speed_lbl = "MAX";
+    let mut best_flatness = f64::INFINITY;
+
+    for (si, &(spd, lbl)) in speed_candidates.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Калибровка отменена.".to_string());
+        }
+        set_stage(
+            progress,
+            0.06 + 0.08 * (si as f32 / speed_candidates.len() as f32),
+            format!("Автоподбор идеальной CAV-скорости ({}/{}: {lbl})...", si + 1, speed_candidates.len()),
+        );
+        drv.set_cd_speed(spd);
+        let mut ps = Vec::with_capacity(3);
+        for &lba in &scan_lbas {
+            if let Ok((p, _)) = measure_true_period(&mut drv, lba, &mut fua_honored, cancel) {
+                ps.push(p);
+            }
+        }
+        if ps.len() == 3 {
+            let med = percentile(&ps, 50.0);
+            let flat = ps.iter().map(|&p| (p - med).abs() / med).fold(0.0_f64, f64::max);
+            diag_log.push_str(&format!(
+                "Speed {lbl} ({spd} KB/s): T=[{:.5}, {:.5}, {:.5}]s ({:.0} RPM), flatness={:.4}%\n",
+                ps[0], ps[1], ps[2], 60.0 / med, flat * 100.0
+            ));
+            if flat < best_flatness {
+                best_flatness = flat;
+                best_speed = spd;
+                best_speed_lbl = lbl;
+            }
+            if flat < 0.0018 {
+                break;
+            }
+        }
+    }
+    drv.set_cd_speed(best_speed);
+    diag_log.push_str(&format!(
+        "Selected speed: {best_speed_lbl} ({best_speed} KB/s), flatness={:.4}%\n",
+        best_flatness * 100.0
+    ));
+
+    let measure_phase_burst_once = |drv: &mut OpticalDrive,
+                                    a_lba: usize,
+                                    b_lba: usize,
+                                    period_s: f64,
+                                    cycles: usize,
+                                    fua_ok: bool|
      -> Option<(f64, f64, f64)> {
         let a = align16(a_lba);
         let b = align16(b_lba);
-        let need_evict = !fua_ok && b >= a && (b - a) < 3072;
+        let need_evict = !fua_ok && a.abs_diff(b) < 3072;
         let evict = if need_evict { evictor_for(a, b) } else { 0 };
 
-        let _ = read_sec(drv, a);
-        let _ = read_sec(drv, b);
+        for _ in 0..2 {
+            let _ = read_sec(drv, a);
+            let _ = read_sec(drv, b);
+        }
 
         let mut ta = Vec::with_capacity(cycles + 1);
         let mut tb = Vec::with_capacity(cycles);
@@ -305,6 +365,27 @@ pub fn run_auto_calibration(
         ta.push(t_a_last);
 
         extract_burst_phase(&ta, &tb, period_s)
+    };
+
+    let measure_phase_burst = |drv: &mut OpticalDrive,
+                               a_lba: usize,
+                               b_lba: usize,
+                               period_s: f64,
+                               cycles: usize,
+                               fua_ok: bool|
+     -> Option<(f64, f64, f64)> {
+        let r1 = measure_phase_burst_once(drv, a_lba, b_lba, period_s, cycles, fua_ok);
+        match r1 {
+            Some(v1) if v1.1 <= 0.025 => Some(v1),
+            Some(v1) => {
+                if let Some(v2) = measure_phase_burst_once(drv, a_lba, b_lba, period_s, cycles, fua_ok) {
+                    if v2.1 < v1.1 { Some(v2) } else { Some(v1) }
+                } else {
+                    Some(v1)
+                }
+            }
+            None => measure_phase_burst_once(drv, a_lba, b_lba, period_s, cycles, fua_ok),
+        }
     };
 
     let probe_fracs = [0.0_f64, 0.25, 0.50, 0.75, 1.0];
@@ -348,7 +429,7 @@ pub fn run_auto_calibration(
     let cp_med = percentile(&cp_vals, 50.0);
     let cav_agree_cnt = cp_vals
         .iter()
-        .filter(|&&p| (p - cp_med).abs() / cp_med < 0.015)
+        .filter(|&&p| (p - cp_med).abs() / cp_med < 0.0035)
         .count();
     let is_full_cav = cav_agree_cnt + 1 >= cp_vals.len() && cp_vals.len() >= 3;
 
@@ -357,7 +438,7 @@ pub fn run_auto_calibration(
     while ci < corr_periods.len() {
         let mut cj = ci;
         while cj + 1 < corr_periods.len()
-            && (corr_periods[cj + 1].1 - corr_periods[ci].1).abs() / corr_periods[ci].1 < 0.010
+            && (corr_periods[cj + 1].1 - corr_periods[ci].1).abs() / corr_periods[ci].1 < 0.004
         {
             cj += 1;
         }
@@ -410,7 +491,7 @@ pub fn run_auto_calibration(
                     60.0 / p_approx
                 ),
             );
-            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, p_approx, 10, fua_honored) {
+            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, p_approx, 14, fua_honored) {
                 obs.push(PhaseObs {
                     na: z + ecc_offset,
                     nb: b + ecc_offset,
@@ -430,7 +511,13 @@ pub fn run_auto_calibration(
     let cov_frac = (max_readable as f64) / (total_sectors as f64);
 
     let (r_in, r_out, p1, p2, p3, rms_deg, inliers, speed_mode) = if is_full_cav {
-        let mut dn = 4096usize;
+        let r_in_0 = u * NOMINAL_B_MM;
+        let pitch_mm_0 = v * NOMINAL_B_MM;
+        let total_len = (total_sectors as f64) * SEC_MM_NOM;
+        let r_out_0 = (r_in_0 * r_in_0 + (pitch_mm_0 * total_len) / std::f64::consts::PI).sqrt();
+        let mut live_params = [r_in_0, r_out_0, 0.0, 0.0, 0.0];
+
+        let mut dn = 3072usize;
         let mut step_k = 0usize;
         while n_start + dn < n_end {
             if cancel.load(Ordering::Relaxed) {
@@ -439,10 +526,10 @@ pub fn run_auto_calibration(
             let b = align16(n_start + dn);
             set_stage(
                 progress,
-                0.54 + 0.16 * ((step_k as f32) / 10.0).min(1.0),
+                0.54 + 0.16 * ((step_k as f32) / 14.0).min(1.0),
                 format!("Этап 2/3 • Прогрессивный захват фазы RTK (dN={dn})..."),
             );
-            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 12, fua_honored) {
+            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 18, fua_honored) {
                 cur_t = tf;
                 obs.push(PhaseObs {
                     na: n_start + ecc_offset,
@@ -450,29 +537,51 @@ pub fn run_auto_calibration(
                     phi,
                     sigma,
                 });
-                let (nu, nv) = unwrap_and_fit_uv(&obs, u, v);
-                u = nu;
-                v = nv;
+                let live_order = if dn < 100_000 { 0 } else if dn < 350_000 { 1 } else if dn < 800_000 { 2 } else { 3 };
+                let (ri, ro, c1, c2, c3, _, _) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, live_order);
+                live_params = [ri, ro, c1, c2, c3];
             }
-            dn = dn.saturating_mul(2);
+            let next_dn = (((dn as f64) * 1.6) as usize / 16) * 16;
+            dn = next_dn.max(dn + 1024);
             step_k += 1;
         }
 
-        for i in 1..=16usize {
+        for i in 1..=24usize {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Калибровка отменена.".to_string());
             }
-            let b = align16(n_start + (((n_end - n_start) as f64) * (i as f64 / 16.0)) as usize);
+            let b = align16(n_start + (((n_end - n_start) as f64) * (i as f64 / 24.0)) as usize);
             set_stage(
                 progress,
-                0.70 + 0.22 * (i as f32 / 16.0),
-                format!("Этап 3/3 • Полнодисковые RTK-якоря ({i}/16, LBA {b})..."),
+                0.70 + 0.15 * (i as f32 / 24.0),
+                format!("Этап 3/3 • Внутренние RTK-якоря ({i}/24, LBA {b})..."),
             );
-            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 12, fua_honored) {
+            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, n_start, b, cur_t, 20, fua_honored) {
                 cur_t = tf;
                 obs.push(PhaseObs {
                     na: n_start + ecc_offset,
                     nb: b + ecc_offset,
+                    phi,
+                    sigma,
+                });
+            }
+        }
+
+        for i in 1..=12usize {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Калибровка отменена.".to_string());
+            }
+            let a = align16(n_start + (((n_end - n_start) as f64) * (i as f64 / 13.0)) as usize);
+            set_stage(
+                progress,
+                0.85 + 0.07 * (i as f32 / 12.0),
+                format!("Этап 3/3 • Внешние перекрёстные RTK-якоря ({i}/12, LBA {a})..."),
+            );
+            if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, a, n_end, cur_t, 20, fua_honored) {
+                cur_t = tf;
+                obs.push(PhaseObs {
+                    na: a + ecc_offset,
+                    nb: n_end + ecc_offset,
                     phi,
                     sigma,
                 });
@@ -487,11 +596,11 @@ pub fn run_auto_calibration(
         } else {
             0
         };
-        let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm(&obs, total_sectors, u, v, poly_order);
+        let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm_warm(&obs, total_sectors, live_params, poly_order);
         let tag = if fua_honored {
-            "CAV Global RTK"
+            format!("CAV v3.0 RTK ({best_speed_lbl})")
         } else {
-            "CAV Global RTK • Cache-Bypass"
+            format!("CAV v3.0 RTK • Cache-Bypass ({best_speed_lbl})")
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     } else {
@@ -503,7 +612,7 @@ pub fn run_auto_calibration(
             let mut t_live = measure_true_period(&mut drv, s_start, &mut fua_honored, cancel)
                 .map(|x| x.0)
                 .unwrap_or(t_span);
-            let mut dn = 4096usize;
+            let mut dn = 3072usize;
             while s_start + dn < s_end {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Калибровка отменена.".to_string());
@@ -514,7 +623,7 @@ pub fn run_auto_calibration(
                     0.54 + 0.14 * ((si + 1) as f32 / cav_spans.len().max(1) as f32),
                     format!("Этап 2/3 • Захват фазы CAV-сегмента (dN={dn})..."),
                 );
-                if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 12, fua_honored) {
+                if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 18, fua_honored) {
                     t_live = tf;
                     obs.push(PhaseObs {
                         na: s_start + ecc_offset,
@@ -526,14 +635,15 @@ pub fn run_auto_calibration(
                     u = nu;
                     v = nv;
                 }
-                dn = dn.saturating_mul(2);
+                let next_dn = (((dn as f64) * 1.6) as usize / 16) * 16;
+                dn = next_dn.max(dn + 1024);
             }
-            for i in 1..=8usize {
+            for i in 1..=12usize {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Калибровка отменена.".to_string());
                 }
-                let b = align16(s_start + ((span_len as f64) * (i as f64 / 8.0)) as usize);
-                if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 12, fua_honored) {
+                let b = align16(s_start + ((span_len as f64) * (i as f64 / 12.0)) as usize);
+                if let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, s_start, b, t_live, 18, fua_honored) {
                     t_live = tf;
                     obs.push(PhaseObs {
                         na: s_start + ecc_offset,
@@ -545,7 +655,7 @@ pub fn run_auto_calibration(
             }
         }
 
-        let num_clv_zones = 10usize;
+        let num_clv_zones = 12usize;
         for zi in 0..num_clv_zones {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Калибровка отменена.".to_string());
@@ -565,7 +675,7 @@ pub fn run_auto_calibration(
                 .or_else(|| measure_true_period(&mut drv, z, &mut fua_honored, cancel).ok().map(|x| x.0))
                 .unwrap_or(cp_med);
 
-            for &dn in &[4096usize, 8192, 16384, 32768, 65536] {
+            for &dn in &[3072usize, 6144, 12288, 24576, 49152] {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Калибровка отменена.".to_string());
                 }
@@ -578,7 +688,7 @@ pub fn run_auto_calibration(
                     0.68 + 0.24 * (zi as f32 / num_clv_zones as f32),
                     format!("Этап 3/3 • Многомасштабный CLV-захват (зона {}/{}, dN={dn})...", zi + 1, num_clv_zones),
                 );
-                let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, t_z, 12, fua_honored) else {
+                let Some((phi, sigma, tf)) = measure_phase_burst(&mut drv, z, b, t_z, 18, fua_honored) else {
                     break;
                 };
                 t_z = tf;
@@ -606,9 +716,9 @@ pub fn run_auto_calibration(
         };
         let (ri, ro, c1, c2, c3, rms, inl) = solve_full_poly_lm(&obs, total_sectors, u, v, poly_order);
         let tag = if !cav_spans.is_empty() {
-            "P-CAV/Z-CLV Hybrid RTK"
+            format!("P-CAV/Z-CLV v3.0 Hybrid ({best_speed_lbl})")
         } else {
-            "CLV Multi-Scale"
+            format!("CLV v3.0 Multi-Scale ({best_speed_lbl})")
         };
         (ri, ro, c1, c2, c3, rms, inl, tag)
     };
@@ -625,13 +735,20 @@ pub fn run_auto_calibration(
     let pitch_um = geo.avg_pitch_um();
     let avg_rpm = if cp_med > 0.0 { 60.0 / cp_med } else { 0.0 };
 
+    diag_log.push_str(&format!(
+        "Mode: {speed_mode}\nResult: r_in={r_in:.6} mm, r_out={r_out:.6} mm, pitch={pitch_um:.6} um\np1={p1:.8}, p2={p2:.8}, p3={p3:.8}\nInliers: {inliers}/{}\nResidual RMS: {rms_deg:.4} deg\n",
+        obs.len()
+    ));
+    let report_path = calibration_config_path().with_file_name("laserdiscart_calibration_report.txt");
+    let _ = std::fs::write(&report_path, &diag_log);
+
     if !(21.5..=26.5).contains(&r_in) || !(50.0..=59.5).contains(&r_out) || rms_deg > 25.0 || inliers < 10 {
         return Err(format!(
             "Калибровка дала физически некорректный результат (r_in={r_in:.3} мм, r_out={r_out:.3} мм, RMS={rms_deg:.1}°, точек={inliers}). Повторите калибровку."
         ));
     }
 
-    set_stage(progress, 1.0, "Калибровка успешно завершена!");
+    set_stage(progress, 1.0, "Калибровка v3.0 успешно завершена!");
     Ok(CalibrationResult {
         drive_model: format!("{model} [{speed_mode}]"),
         rpm: avg_rpm,

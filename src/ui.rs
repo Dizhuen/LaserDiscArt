@@ -350,9 +350,9 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v2.2 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v3.0 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
-                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK-автокалибровка v2.0 • {mode_tag}")).small().weak());
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK-автокалибровка v3.0 • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };

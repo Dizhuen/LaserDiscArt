@@ -16,6 +16,7 @@ pub mod platform {
     const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
     const THREAD_PRIORITY_NORMAL: i32 = 0;
     const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
     #[repr(C)]
     struct ScsiPassThroughDirect {
@@ -69,13 +70,22 @@ pub mod platform {
         fn SetThreadPriority(hThread: Handle, nPriority: i32) -> i32;
     }
 
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
+
     pub struct HighPriorityGuard;
 
     impl HighPriorityGuard {
         pub fn enter() -> Self {
             unsafe {
+                let _ = timeBeginPeriod(1);
                 let h = GetCurrentThread();
-                let _ = SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+                if SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL) == 0 {
+                    let _ = SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+                }
             }
             Self
         }
@@ -86,6 +96,7 @@ pub mod platform {
             unsafe {
                 let h = GetCurrentThread();
                 let _ = SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
+                let _ = timeEndPeriod(1);
             }
         }
     }
