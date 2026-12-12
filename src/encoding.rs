@@ -289,6 +289,162 @@ pub fn launch_imgburn(image_path: &Path, media_type: DiscMediaType) -> Result<St
         .map_err(|e| format!("Не удалось запустить ImgBurn: {e}"))?;
     Ok(format!("ImgBurn запущен ({speed}, без верификации) с образом {}", image_path.display()))
 }
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    pub fn new() -> Self {
+        Self { state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buf: [0u8; 64], buf_len: 0, total_bits: 0 }
+    }
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([block[4*i], block[4*i+1], block[4*i+2], block[4*i+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        let add = [a, b, c, d, e, f, g, h];
+        for i in 0..8 { self.state[i] = self.state[i].wrapping_add(add[i]); }
+    }
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 { let blk = self.buf; self.compress(&blk); self.buf_len = 0; }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64]; blk.copy_from_slice(&data[..64]); self.compress(&blk); data = &data[64..];
+        }
+        if !data.is_empty() { self.buf[..data.len()].copy_from_slice(data); self.buf_len = data.len(); }
+    }
+    pub fn finalize_hex(mut self) -> String {
+        let bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80; self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] { *b = 0; }
+            let blk = self.buf; self.compress(&blk); self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] { *b = 0; }
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let blk = self.buf; self.compress(&blk);
+        let mut out = String::with_capacity(64);
+        for word in self.state { out.push_str(&format!("{word:08x}")); }
+        out
+    }
+}
+
+pub fn merge_android_parts(
+    input_path: &Path, output_path: &Path,
+    progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    let res = merge_android_parts_inner(input_path, output_path, progress_num, progress_den, cancel_flag);
+    if res.is_err() { let _ = std::fs::remove_file(output_path); }
+    res
+}
+
+fn merge_android_parts_inner(
+    input_path: &Path, output_path: &Path,
+    progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut part_specs: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let is_cd_bin: bool;
+    let ext_lower = input_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext_lower == "ldajoin" {
+        let text = std::fs::read_to_string(input_path).map_err(|e| format!("Не удалось прочитать манифест: {e}"))?;
+        let mut map = HashMap::new();
+        for line in text.lines() { if let Some((k, v)) = line.split_once('=') { map.insert(k.trim().to_string(), v.trim().to_string()); } }
+        let total_parts: usize = map.get("total_parts").and_then(|s| s.parse().ok())
+            .ok_or_else(|| "В манифесте .ldajoin отсутствует корректное поле total_parts.".to_string())?;
+        is_cd_bin = map.get("format").map(|s| s == "cd_bin").unwrap_or(false);
+        let base_name = map.get("base_name").cloned().unwrap_or_else(|| "laser_art.iso".to_string());
+        for i in 1..=total_parts {
+            let fname = map.get(&format!("part_{i}_file")).cloned().unwrap_or_else(|| format!("{base_name}.part{i:03}"));
+            let sha = map.get(&format!("part_{i}_sha256")).cloned().filter(|s| s.len() == 64);
+            part_specs.push((parent.join(fname), sha));
+        }
+    } else {
+        let fname = input_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let prefix = fname.rfind(".part").map(|idx| &fname[..idx])
+            .ok_or_else(|| "Выберите файл манифеста .ldajoin или первую часть .part001.".to_string())?;
+        is_cd_bin = prefix.to_ascii_lowercase().ends_with(".bin");
+        for i in 1..=999usize {
+            let cand = parent.join(format!("{prefix}.part{i:03}"));
+            if cand.exists() { part_specs.push((cand, None)); } else { break; }
+        }
+    }
+    if part_specs.is_empty() { return Err("Не найдено ни одной части образа для объединения.".to_string()); }
+    let mut total_bytes = 0u64;
+    for (p, _) in &part_specs {
+        let meta = std::fs::metadata(p).map_err(|_| format!("Отсутствует часть образа: {}. Перенесите все части в одну папку и повторите.", p.file_name().and_then(|s| s.to_str()).unwrap_or("?")))?;
+        total_bytes += meta.len();
+    }
+    progress_den.store(total_bytes.max(1), Ordering::Relaxed);
+    progress_num.store(0, Ordering::Relaxed);
+    let out_file = File::create(output_path).map_err(|e| format!("Не удалось создать итоговый образ: {e}"))?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut written_total = 0u64;
+    for (idx, (part_path, expected_sha)) in part_specs.iter().enumerate() {
+        let mut f = File::open(part_path).map_err(|e| format!("Ошибка открытия {}: {e}", part_path.display()))?;
+        let mut hasher = Sha256::new();
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) { return Err("Объединение отменено пользователем.".to_string()); }
+            let n = f.read(&mut buf).map_err(|e| format!("Ошибка чтения части {}: {e}", idx + 1))?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n]).map_err(|e| format!("Ошибка записи итогового образа: {e}"))?;
+            written_total += n as u64;
+            progress_num.store(written_total, Ordering::Relaxed);
+        }
+        if let Some(exp) = expected_sha {
+            let got = hasher.finalize_hex();
+            if !got.eq_ignore_ascii_case(exp) {
+                return Err(format!("Повреждена часть {} ({}): несовпадение SHA-256.", idx + 1, part_path.file_name().and_then(|s| s.to_str()).unwrap_or("?")));
+            }
+        }
+    }
+    writer.flush().map_err(|e| format!("Ошибка сброса буфера: {e}"))?;
+    if is_cd_bin {
+        let cue_path = output_path.with_extension("cue");
+        let bin_name = output_path.file_name().and_then(|s| s.to_str()).unwrap_or("laser_art_cd.bin");
+        let cue = format!("FILE \"{bin_name}\" BINARY\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n");
+        std::fs::write(&cue_path, cue).map_err(|e| format!("Не удалось создать CUE: {e}"))?;
+        Ok(cue_path)
+    } else {
+        Ok(output_path.to_path_buf())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -335,5 +491,24 @@ mod tests {
         assert_eq!(seen[0][23], 1);
         assert_eq!(seen[107][0], 1);
         assert_eq!(seen[102][1], 1);
+    }
+    #[test]
+    fn test_sha256_and_android_part_merge() {
+        let mut h = Sha256::new(); h.update(b"abc");
+        assert_eq!(h.finalize_hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let dir = std::env::temp_dir().join("lda_merge_test");
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let p1 = vec![0x92u8; 4096]; let p2 = vec![0xA5u8; 2048];
+        let mut h1 = Sha256::new(); h1.update(&p1); let s1 = h1.finalize_hex();
+        let mut h2 = Sha256::new(); h2.update(&p2); let s2 = h2.finalize_hex();
+        std::fs::write(dir.join("art.iso.part001"), &p1).unwrap();
+        std::fs::write(dir.join("art.iso.part002"), &p2).unwrap();
+        let m_path = dir.join("art.ldajoin");
+        std::fs::write(&m_path, format!("format=dvd_iso\nbase_name=art.iso\ntotal_parts=2\npart_1_file=art.iso.part001\npart_1_sha256={s1}\npart_2_file=art.iso.part002\npart_2_sha256={s2}\n")).unwrap();
+        let out_path = dir.join("merged.iso");
+        let res = merge_android_parts(&m_path, &out_path, &Arc::new(AtomicU64::new(0)), &Arc::new(AtomicU64::new(1)), &Arc::new(AtomicBool::new(false))).expect("merge failed");
+        assert_eq!(res, out_path);
+        assert_eq!(std::fs::read(&out_path).unwrap().len(), 6144);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
