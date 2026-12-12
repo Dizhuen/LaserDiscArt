@@ -1,7 +1,7 @@
 use crate::calibration::{
     detect_optical_drives, load_saved_calibration, run_auto_calibration, save_calibration_file,
 };
-use crate::encoding::{generate_cd_bin_cue, generate_dvd_iso, launch_imgburn};
+use crate::encoding::{generate_cd_bin_cue, generate_dvd_iso, launch_imgburn, merge_android_parts};
 use crate::geometry::SpiralGeometry;
 use crate::imaging::{build_fast_gray_grid, build_tone_grid, DiscMaskLut, ImageLayer, SourcePhoto};
 use crate::models::{
@@ -225,6 +225,38 @@ impl LaserDiscApp {
             }
         });
     }
+    fn start_merge_android_parts(&mut self) {
+        let Some(in_path) = rfd::FileDialog::new()
+            .set_title("Выберите манифест .ldajoin или первую часть .part001")
+            .add_filter("Манифест или части LaserDiscArt", &["ldajoin", "part001"])
+            .pick_file()
+        else { return; };
+        let fname_lower = in_path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_cd = fname_lower.contains(".bin.");
+        let default_out = if is_cd { "laser_art_cd.bin" } else { "laser_art_dvd.iso" };
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title(if is_cd { "Сохранить итоговый образ CD (.bin)" } else { "Сохранить итоговый образ DVD (.iso)" })
+            .set_file_name(default_out)
+            .add_filter(if is_cd { "Образ CD BIN" } else { "Образ DVD ISO" }, if is_cd { &["bin"] } else { &["iso"] })
+            .save_file()
+        else { return; };
+
+        let progress_num = Arc::new(AtomicU64::new(0));
+        let progress_den = Arc::new(AtomicU64::new(1));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let (p_num, p_den, c_flag, res_arc) = (Arc::clone(&progress_num), Arc::clone(&progress_den), Arc::clone(&cancel_flag), Arc::clone(&result));
+        self.status_text = "Объединение частей образа с Android (проверка SHA-256)...".to_string();
+        self.export_job = Some(ExportJob { progress_num, progress_den, cancel_flag, result });
+
+        thread::spawn(move || {
+            let outcome = merge_android_parts(&in_path, &out_path, &p_num, &p_den, &c_flag);
+            if let Ok(mut guard) = res_arc.lock() {
+                *guard = Some(outcome);
+            }
+        });
+    }
+
 
     fn start_export(&mut self) {
         if self.layers.is_empty() && !self.settings.calibration_mode {
@@ -703,6 +735,10 @@ impl eframe::App for LaserDiscApp {
                 ui.add_space(10.0);
                 if ui.add_enabled(!is_busy, egui::Button::new(egui::RichText::new("Создать образ для ImgBurn...").strong()).min_size(egui::vec2(325.0, 36.0))).clicked() {
                     self.start_export();
+                }
+                ui.add_space(6.0);
+                if ui.add_enabled(!is_busy, egui::Button::new("Объединить части с Android (.ldajoin / .part001)...").min_size(egui::vec2(325.0, 30.0))).clicked() {
+                    self.start_merge_android_parts();
                 }
                 ui.add_space(6.0);
                 if ui.add_enabled(!is_busy && self.last_generated_path.is_some(), egui::Button::new("Открыть последний образ в ImgBurn").min_size(egui::vec2(325.0, 30.0))).clicked() {
