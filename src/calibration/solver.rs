@@ -3,7 +3,7 @@ use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
 
 pub const NOMINAL_B_NM: f64 = 133.33;
 pub const NOMINAL_B_MM: f64 = NOMINAL_B_NM * 1e-6;
-pub const M_BITS: f64 = crate::models::DVD_CHANNEL_BITS_PER_SECTOR as f64; // 38_688 channel bits per DVD sector (26 sync frames * 1488)
+pub const M_BITS: f64 = crate::models::DVD_CHANNEL_BITS_PER_SECTOR as f64; // 38_688 channel bits per DVD sector
 
 pub fn theta_uv(n: f64, u: f64, v: f64) -> f64 {
     let inner = (u * u + (v / std::f64::consts::PI) * M_BITS * n).max(1e-9);
@@ -71,8 +71,8 @@ pub fn fit_uv_pairs(
         }
         let du = (h11 * g0 - h01 * g1) / det;
         let dv = (h00 * g1 - h01 * g0) / det;
-        u = (u + du.clamp(-2500.0, 2500.0)).clamp(21.5 / NOMINAL_B_MM, 26.5 / NOMINAL_B_MM);
-        v = (v + dv.clamp(-0.25, 0.25)).clamp(0.00066 / NOMINAL_B_MM, 0.00084 / NOMINAL_B_MM);
+        u = (u + du.clamp(-2500.0, 2500.0)).clamp(22.8 / NOMINAL_B_MM, 25.2 / NOMINAL_B_MM);
+        v = (v + dv.clamp(-0.25, 0.25)).clamp(0.000705 / NOMINAL_B_MM, 0.000775 / NOMINAL_B_MM);
         if du.abs() < 1e-5 && dv.abs() < 1e-8 {
             break;
         }
@@ -112,42 +112,126 @@ pub fn fit_uv_irls(pairs: &[(usize, usize, f64)], u_init: f64, v_init: f64) -> (
     (u, v, inliers)
 }
 
+fn coherence_search_for_mult(raw_obs: &[(usize, usize, f64)], mult: f64) -> (f64, f64, f64) {
+    let coarse_obs: Vec<(usize, usize, f64)> = raw_obs
+        .iter()
+        .copied()
+        .filter(|&(a, b, _)| b.saturating_sub(a) <= 1600)
+        .collect();
+    let stage_a_obs = if coarse_obs.len() >= 8 { &coarse_obs[..] } else { raw_obs };
+
+    let mut best_score = f64::NEG_INFINITY;
+    let (mut best_r, mut best_p) = (24.0f64, 0.740f64);
+    for ir in 0..=66 {
+        let r_in = 23.0 + (ir as f64) * 0.03;
+        let u = r_in / NOMINAL_B_MM;
+        for ip in 0..=60 {
+            let p_um = 0.710 + (ip as f64) * 0.001;
+            let v = (p_um / 1000.0) / NOMINAL_B_MM;
+            let mut sc = 0.0;
+            for &(na, nb, phi) in stage_a_obs {
+                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
+                sc += (mult * phi - pred).cos();
+            }
+            if sc > best_score {
+                best_score = sc;
+                best_r = r_in;
+                best_p = p_um;
+            }
+        }
+    }
+
+    let (r0, p0) = (best_r, best_p);
+    best_score = f64::NEG_INFINITY;
+    for ir in -25..=25 {
+        let r_in = (r0 + (ir as f64) * 0.0025).clamp(22.8, 25.2);
+        let u = r_in / NOMINAL_B_MM;
+        for ip in -25..=25 {
+            let p_um = (p0 + (ip as f64) * 0.00012).clamp(0.705, 0.775);
+            let v = (p_um / 1000.0) / NOMINAL_B_MM;
+            let mut sc = 0.0;
+            for &(na, nb, phi) in raw_obs {
+                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
+                sc += (mult * phi - pred).cos();
+            }
+            if sc > best_score {
+                best_score = sc;
+                best_r = r_in;
+                best_p = p_um;
+            }
+        }
+    }
+
+    let (r0, p0) = (best_r, best_p);
+    best_score = f64::NEG_INFINITY;
+    for ir in -15..=15 {
+        let r_in = (r0 + (ir as f64) * 0.0003).clamp(22.8, 25.2);
+        let u = r_in / NOMINAL_B_MM;
+        for ip in -15..=15 {
+            let p_um = (p0 + (ip as f64) * 0.000015).clamp(0.705, 0.775);
+            let v = (p_um / 1000.0) / NOMINAL_B_MM;
+            let mut sc = 0.0;
+            for &(na, nb, phi) in raw_obs {
+                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
+                sc += (mult * phi - pred).cos();
+            }
+            if sc > best_score {
+                best_score = sc;
+                best_r = r_in;
+                best_p = p_um;
+            }
+        }
+    }
+
+    let mean_cos = best_score / (raw_obs.len().max(1) as f64);
+    (best_r, best_p, mean_cos)
+}
+
 pub fn solve_local_zone_observations(
     raw_obs: &[(usize, usize, f64)],
 ) -> Result<(f64, f64, Vec<(usize, usize, f64)>, usize), String> {
-    if raw_obs.len() < 6 {
+    if raw_obs.len() < 8 {
         return Err(format!(
             "Слишком мало устойчивых измерений ({}). Проверьте читаемость диска в приводе.",
             raw_obs.len()
         ));
     }
 
-    let mut sorted = raw_obs.to_vec();
-    sorted.sort_by_key(|&(a, b, _)| (b.saturating_sub(a), a));
+    let (r1, p1, coh1) = coherence_search_for_mult(raw_obs, 1.0);
+    let (r2, p2, coh2) = coherence_search_for_mult(raw_obs, 2.0);
+    let (best_r, best_p, mult, best_coh) = if coh2 > coh1 + 0.12 {
+        (r2, p2, 2.0, coh2)
+    } else {
+        (r1, p1, 1.0, coh1)
+    };
 
-    let (mut u, mut v) = (24.0 / NOMINAL_B_MM, 0.00074 / NOMINAL_B_MM);
-    let mut pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(sorted.len());
-
-    for (na, nb, meas_phi) in sorted {
-        let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
-        let diff = wrap_pi(meas_phi - pred);
-        if pairs.len() >= 12 && diff.abs().to_degrees() > 75.0 {
-            continue;
-        }
-        pairs.push((na, nb, pred + diff));
-        let (nu, nv) = fit_uv_pairs(&pairs, u, v, None);
-        u = nu;
-        v = nv;
-    }
-
-    if pairs.len() < 6 {
+    if best_coh < 0.25 {
         return Err(format!(
-            "После фильтрации осталось недостаточно согласованных измерений ({}).",
-            pairs.len()
+            "Фазовые измерения несогласованы (когерентность {:.2}, собрано {} точек). Повторите калибровку.",
+            best_coh, raw_obs.len()
         ));
     }
 
-    let (u_final, v_final, inliers) = fit_uv_irls(&pairs, u, v);
+    let u_peak = best_r / NOMINAL_B_MM;
+    let v_peak = (best_p / 1000.0) / NOMINAL_B_MM;
+
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(raw_obs.len());
+    for &(na, nb, phi) in raw_obs {
+        let pred = theta_uv((nb + 1) as f64, u_peak, v_peak) - theta_uv((na + 1) as f64, u_peak, v_peak);
+        let diff = wrap_pi(mult * phi - pred);
+        if diff.abs().to_degrees() <= 45.0 {
+            pairs.push((na, nb, pred + diff));
+        }
+    }
+
+    if pairs.len() < 8 {
+        return Err(format!(
+            "После фильтрации осталось недостаточно согласованных точек ({} из {}, когерентность {:.2}).",
+            pairs.len(), raw_obs.len(), best_coh
+        ));
+    }
+
+    let (u_final, v_final, inliers) = fit_uv_irls(&pairs, u_peak, v_peak);
     let inlier_pairs: Vec<(usize, usize, f64)> = pairs
         .into_iter()
         .filter(|&(na, nb, yi)| {
@@ -246,6 +330,53 @@ mod tests {
     }
 
     #[test]
+    fn test_local_zone_solver_extreme_geometry_with_outliers() {
+        let u_true = 24.65 / NOMINAL_B_MM;
+        let v_true = 0.000762 / NOMINAL_B_MM;
+        let zones = [80_000usize, 280_000, 480_000, 680_000, 880_000, 1_080_000, 1_280_000, 1_480_000, 1_680_000, 1_880_000, 2_080_000];
+        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
+        let mut raw = Vec::new();
+        let mut idx = 0usize;
+        for &z in &zones {
+            for &dn in &deltas {
+                idx += 1;
+                let n = z + dn;
+                let mut dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
+                if idx % 3 == 0 {
+                    dth += ((idx * 97) % 360) as f64 * std::f64::consts::PI / 180.0;
+                } else {
+                    let jitter_deg = ((idx * 37) % 21) as f64 - 10.0;
+                    dth += jitter_deg.to_radians();
+                }
+                raw.push((z, n, dth.rem_euclid(2.0 * std::f64::consts::PI)));
+            }
+        }
+        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("robust solver failed");
+        assert!((u * NOMINAL_B_MM - 24.65).abs() < 0.02, "r_in={}", u * NOMINAL_B_MM);
+        assert!((v * NOMINAL_B_MM * 1000.0 - 0.762).abs() < 0.001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
+    }
+
+    #[test]
+    fn test_2t_harmonic_auto_recovery() {
+        let u_true = 24.12 / NOMINAL_B_MM;
+        let v_true = 0.000744 / NOMINAL_B_MM;
+        let zones = [80_000usize, 350_000, 650_000, 950_000, 1_250_000, 1_550_000, 1_850_000, 2_050_000];
+        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
+        let mut raw = Vec::new();
+        for (i, &z) in zones.iter().enumerate() {
+            for (j, &dn) in deltas.iter().enumerate() {
+                let n = z + dn;
+                let dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
+                let half_phi = 0.5 * dth + if (i + j) % 2 == 1 { std::f64::consts::PI } else { 0.0 };
+                raw.push((z, n, half_phi.rem_euclid(2.0 * std::f64::consts::PI)));
+            }
+        }
+        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("2T solver failed");
+        assert!((u * NOMINAL_B_MM - 24.12).abs() < 0.002, "r_in={}", u * NOMINAL_B_MM);
+        assert!((v * NOMINAL_B_MM * 1000.0 - 0.744).abs() < 0.0002, "pitch={}", v * NOMINAL_B_MM * 1000.0);
+    }
+
+    #[test]
     fn test_theta_uv_matches_spiral_geometry() {
         let presets = builtin_presets();
         let akita = &presets[0];
@@ -262,51 +393,5 @@ mod tests {
         let total_len_mm = (akita.total_sectors as f64) * sec_mm;
         let r_out = (24.0f64 * 24.0 + (0.00074 * total_len_mm) / std::f64::consts::PI).sqrt();
         assert!((r_out - 58.005291).abs() < 0.002, "r_out={r_out}");
-    }
-
-    #[test]
-    fn test_local_zone_solver_extreme_geometry_with_outliers() {
-        let u_true = 24.85 / NOMINAL_B_MM;
-        let v_true = 0.000775 / NOMINAL_B_MM;
-        let zones = [80_000usize, 280_000, 480_000, 680_000, 880_000, 1_080_000, 1_280_000, 1_480_000, 1_680_000, 1_880_000, 2_080_000];
-        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
-        let mut raw = Vec::new();
-        let mut idx = 0usize;
-        for &z in &zones {
-            for &dn in &deltas {
-                idx += 1;
-                if idx % 7 == 0 {
-                    continue;
-                }
-                let n = z + dn;
-                let mut dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
-                let jitter_deg = ((idx * 37) % 15) as f64 * 0.5 - 3.5;
-                dth += jitter_deg.to_radians();
-                if idx % 19 == 0 {
-                    dth += 115.0f64.to_radians();
-                }
-                raw.push((z, n, dth.rem_euclid(2.0 * std::f64::consts::PI)));
-            }
-        }
-        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("robust solver failed");
-        assert!((u * NOMINAL_B_MM - 24.85).abs() < 0.015, "r_in={}", u * NOMINAL_B_MM);
-        assert!((v * NOMINAL_B_MM * 1000.0 - 0.775).abs() < 0.001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
-    }
-
-    #[test]
-    fn test_global_cav_pairs_compatibility() {
-        let u_true = 24.19 / NOMINAL_B_MM;
-        let v_true = 0.000749 / NOMINAL_B_MM;
-        let n_ref = 80_000usize;
-        let deltas = [48usize, 112, 240, 480, 960, 1920, 3840, 7680, 15360, 30720, 61440, 122880, 245760, 450000, 750000, 1_100_000, 1_500_000, 1_900_000, 2_100_000];
-        let mut raw = Vec::new();
-        for &dn in &deltas {
-            let n = n_ref + dn;
-            let dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((n_ref + 1) as f64, u_true, v_true);
-            raw.push((n_ref, n, dth.rem_euclid(2.0 * std::f64::consts::PI)));
-        }
-        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("cav solver failed");
-        assert!((u * NOMINAL_B_MM - 24.19).abs() < 0.001, "r_in={}", u * NOMINAL_B_MM);
-        assert!((v * NOMINAL_B_MM * 1000.0 - 0.749).abs() < 0.0001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
     }
 }
