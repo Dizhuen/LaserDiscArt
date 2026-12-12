@@ -178,17 +178,21 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
     let span = outer_r - inner_r;
     let mm_per_px = outer_r / half;
 
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+
     match s.calibration_pattern {
         CalibrationPatternMode::CoarsePitchSweep => {
-            let est_turns = {
-                let total_l = if s.channel_bit_length_nm > 1.0 {
-                    (s.total_sectors as f64) * 38_688.0 * (s.channel_bit_length_nm * 1e-6)
-                } else {
-                    (s.total_sectors as f64 / 75.0) * s.linear_velocity_mm_s.max(100.0)
-                };
-                let avg_pitch = std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) / total_l.max(1.0);
-                span / avg_pitch.max(1e-5)
+            let total_l = if s.channel_bit_length_nm > 1.0 {
+                (s.total_sectors as f64) * 38_688.0 * (s.channel_bit_length_nm * 1e-6)
+            } else {
+                (s.total_sectors as f64 / 75.0) * s.linear_velocity_mm_s.max(100.0)
             };
+            let avg_pitch = (std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) / total_l.max(1.0)).max(1e-5);
             let half_span = s.pitch_sweep_span_pct.clamp(0.01, 2.0) / 100.0;
 
             for y in 0..size {
@@ -203,20 +207,21 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
                     let u = ((r - inner_r) / span).clamp(0.0, 0.999999);
                     let ring_idx = (u * 8.0).floor() as usize;
                     let u_local = u * 8.0 - (ring_idx as f64);
-                    let u_mid = (ring_idx as f64 + 0.5) / 8.0;
+                    let r_mid = inner_r + ((ring_idx as f64 + 0.5) / 8.0) * span;
                     let eps_k = ((ring_idx as f64 - 3.5) / 3.5) * half_span;
 
-                    let twist_deg = eps_k * est_turns * 360.0 * (u - u_mid);
+                    let radial_int = (r - r_mid) + inner_r * inner_r * (1.0 / r - 1.0 / r_mid);
+                    let twist_deg = eps_k * (180.0 / avg_pitch) * radial_int;
                     let mut ang = (dy_mm.atan2(dx_mm).to_degrees() - twist_deg).rem_euclid(360.0);
                     if ang < 0.0 {
                         ang += 360.0;
                     }
 
                     let mut val: u8 = if (((ang / 45.0) as usize) & 1) == 0 { 1 } else { 0 };
-                    if u_local < 0.05 || u_local > 0.95 {
+                    if u_local < 0.045 || u_local > 0.955 {
                         val = if ring_idx % 2 == 0 { 1 } else { 0 };
                     }
-                    if (0.08..=0.22).contains(&u_local) && ang < (ring_idx as f64 + 1.0) * 8.0 {
+                    if (0.08..=0.20).contains(&u_local) && ang < (ring_idx as f64 + 1.0) * 8.0 {
                         if ((ang / 4.0) as usize) & 1 == 0 {
                             val ^= 1;
                         }
@@ -257,41 +262,36 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
                     if r < inner_r || r > outer_r {
                         continue;
                     }
-                    let u = (r - inner_r) / span;
+                    let u = ((r - inner_r) / span).clamp(0.0, 1.0);
                     let mut ang = dy_mm.atan2(dx_mm).to_degrees();
                     if ang < 0.0 {
                         ang += 360.0;
                     }
 
-                    let mut val: u8 = if u < 0.035 || u > 0.965 {
+                    let val: u8 = if u < 0.025 {
                         if (((ang / 90.0) as usize) & 1) == 0 { 0 } else { 1 }
-                    } else if u < 0.22 || u > 0.78 || (0.45..=0.55).contains(&u) {
-                        let mut v = if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 };
-                        if (0.065..=0.175).contains(&u) {
-                            let on_shaft = (0.10..=0.135).contains(&u) && (5.0..=18.0).contains(&ang);
+                    } else if u > 0.965 {
+                        let sector = ((ang / 45.0) as usize).min(7);
+                        let level16 = (sector * 16) / 7;
+                        if level16 > BAYER4[y & 3][x & 3] as usize { 1 } else { 0 }
+                    } else {
+                        let u_band = ((u - 0.025) / 0.940).clamp(0.0, 0.999999);
+                        let band = (u_band * 20.0).floor() as usize;
+                        let mut v = if (band & 1) == 0 {
+                            if (((ang / 90.0) as usize) & 1) == 0 { 1 } else { 0 }
+                        } else {
+                            if (((ang / 22.5) as usize) & 1) == 0 { 1 } else { 0 }
+                        };
+                        if band == 0 && (0.032..=0.068).contains(&u) {
+                            let on_shaft = (0.044..=0.056).contains(&u) && (6.0..=18.0).contains(&ang);
                             let on_head = (18.0..=27.0).contains(&ang)
-                                && (u - 0.118).abs() <= 0.052 * (1.0 - (ang - 18.0) / 9.0);
+                                && (u - 0.050).abs() <= 0.017 * (1.0 - (ang - 18.0) / 9.0);
                             if on_shaft || on_head {
                                 v ^= 1;
                             }
                         }
-                        if (0.83..=0.93).contains(&u) && (4.0..=14.0).contains(&ang) {
-                            v ^= 1;
-                        }
                         v
-                    } else if u < 0.36 || u > 0.64 {
-                        if (((ang / 30.0) as usize) & 1) == 0 { 1 } else { 0 }
-                    } else {
-                        if (((ang / 10.0) as usize) & 1) == 0 { 1 } else { 0 }
                     };
-
-                    for k in 1..10usize {
-                        let b = (k as f64) * 0.1;
-                        if (r - (inner_r + b * span)).abs() < 0.18 {
-                            val ^= 1;
-                            break;
-                        }
-                    }
 
                     if val != 0 {
                         grid[row_off + x] = 255;
@@ -302,7 +302,6 @@ pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
     }
     grid
 }
- 
 
 #[inline]
 fn srgb_u8_to_linear(v: u8) -> f32 {
