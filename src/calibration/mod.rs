@@ -1,5 +1,6 @@
 pub mod scsi;
 pub mod solver;
+pub mod visual;
 
 use crate::models::{CalibrationProgress, CalibrationResult};
 use std::path::PathBuf;
@@ -19,62 +20,63 @@ pub fn calibration_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("laserdiscart_calibration.cfg"))
 }
 
+
+
+pub fn save_calibration_to_path(path: &std::path::Path, res: &CalibrationResult) -> Result<(), String> {
+    let knots_str = visual::format_phase_knots(&res.phase_corr_knots);
+    let mut text = format!(
+        "drive_model={}\nrpm={:.2}\nsteps_used={}\ntotal_sectors={}\ninner_radius_mm={:.6}\nouter_radius_mm={:.6}\npitch_um={:.6}\npitch_linear={:.8}\npitch_quadratic={:.8}\npitch_cubic={:.8}\nresidual_rms_deg={:.4}\n",
+        res.drive_model, res.rpm, res.steps_used, res.total_sectors,
+        res.inner_radius_mm, res.outer_radius_mm, res.pitch_um,
+        res.pitch_linear, res.pitch_quadratic, res.pitch_cubic, res.residual_rms_deg
+    );
+    if !knots_str.is_empty() {
+        text.push_str(&format!("phase_knots={knots_str}\n"));
+    }
+    std::fs::write(path, text).map_err(|e| format!("Не удалось сохранить калибровку: {e}"))
+}
+
 pub fn save_calibration_file(res: &CalibrationResult) -> Result<PathBuf, String> {
     let path = calibration_config_path();
-    let text = format!(
-        "drive_model={}\nrpm={:.2}\nsteps_used={}\ntotal_sectors={}\ninner_radius_mm={:.6}\nouter_radius_mm={:.6}\npitch_um={:.6}\npitch_linear={:.8}\npitch_quadratic={:.8}\npitch_cubic={:.8}\nresidual_rms_deg={:.4}\n",
-        res.drive_model,
-        res.rpm,
-        res.steps_used,
-        res.total_sectors,
-        res.inner_radius_mm,
-        res.outer_radius_mm,
-        res.pitch_um,
-        res.pitch_linear,
-        res.pitch_quadratic,
-        res.pitch_cubic,
-        res.residual_rms_deg
-    );
-    std::fs::write(&path, text).map_err(|e| format!("Не удалось сохранить калибровку: {e}"))?;
+    save_calibration_to_path(&path, res)?;
     Ok(path)
 }
 
-pub fn load_saved_calibration() -> Option<CalibrationResult> {
-    let text = std::fs::read_to_string(calibration_config_path()).ok()?;
+pub fn load_calibration_from_path(path: &std::path::Path) -> Option<CalibrationResult> {
+    let text = std::fs::read_to_string(path).ok()?;
     let mut map = std::collections::HashMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             map.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
+    let phase_corr_knots = map.get("phase_knots").map(|s| visual::parse_phase_knots(s)).unwrap_or_default();
     let res = CalibrationResult {
-        drive_model: map.get("drive_model")?.clone(),
-        rpm: map.get("rpm")?.parse().ok()?,
-        steps_used: map.get("steps_used")?.parse().ok()?,
-        total_sectors: map
-            .get("total_sectors")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
+        drive_model: map.get("drive_model").cloned().unwrap_or_else(|| "Custom".to_string()),
+        rpm: map.get("rpm").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        steps_used: map.get("steps_used").and_then(|s| s.parse().ok()).unwrap_or(0),
+        total_sectors: map.get("total_sectors").and_then(|s| s.parse().ok()).unwrap_or(0),
         inner_radius_mm: map.get("inner_radius_mm")?.parse().ok()?,
         outer_radius_mm: map.get("outer_radius_mm")?.parse().ok()?,
-        pitch_um: map.get("pitch_um")?.parse().ok()?,
-        pitch_linear: map.get("pitch_linear")?.parse().ok()?,
-        pitch_quadratic: map.get("pitch_quadratic")?.parse().ok()?,
-        pitch_cubic: map
-            .get("pitch_cubic")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0),
-        residual_rms_deg: map.get("residual_rms_deg")?.parse().ok()?,
+        pitch_um: map.get("pitch_um").and_then(|s| s.parse().ok()).unwrap_or(0.74),
+        pitch_linear: map.get("pitch_linear").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        pitch_quadratic: map.get("pitch_quadratic").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        pitch_cubic: map.get("pitch_cubic").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        residual_rms_deg: map.get("residual_rms_deg").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        phase_corr_knots,
     };
-    if !(21.5..=26.5).contains(&res.inner_radius_mm)
-        || !(50.0..=59.5).contains(&res.outer_radius_mm)
-        || res.residual_rms_deg > 25.0
+    if !(15.0..=50.0).contains(&res.inner_radius_mm)
+        || !(35.0..=59.5).contains(&res.outer_radius_mm)
+        || res.residual_rms_deg > 45.0
     {
         return None;
     }
     Some(res)
 }
 
+pub fn load_saved_calibration() -> Option<CalibrationResult> {
+    load_calibration_from_path(&calibration_config_path())
+}
 #[cfg(windows)]
 fn set_stage(p: &Arc<Mutex<CalibrationProgress>>, frac: f32, msg: impl Into<String>) {
     if let Ok(mut g) = p.lock() {
@@ -761,5 +763,6 @@ pub fn run_auto_calibration(
         pitch_quadratic: p2,
         pitch_cubic: p3,
         residual_rms_deg: rms_deg,
+        phase_corr_knots: Vec::new(),
     })
 }
