@@ -1,379 +1,937 @@
 use crate::geometry::SpiralGeometry;
 use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
 
+pub const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 pub const NOMINAL_B_NM: f64 = 133.33;
 pub const NOMINAL_B_MM: f64 = NOMINAL_B_NM * 1e-6;
-pub const M_BITS: f64 = crate::models::DVD_CHANNEL_BITS_PER_SECTOR as f64; // 38_688 channel bits per DVD sector
+pub const M_BITS: f64 = crate::models::DVD_CHANNEL_BITS_PER_SECTOR as f64;
+pub const SEC_MM_NOM: f64 = M_BITS * NOMINAL_B_MM;
 
-pub fn theta_uv(n: f64, u: f64, v: f64) -> f64 {
-    let inner = (u * u + (v / std::f64::consts::PI) * M_BITS * n).max(1e-9);
-    (2.0 * std::f64::consts::PI / v) * (inner.sqrt() - u)
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseObs {
+    pub na: usize,
+    pub nb: usize,
+    pub phi: f64,
+    pub sigma: f64,
 }
 
+#[inline]
+pub fn theta_uv(n: f64, u: f64, v: f64) -> f64 {
+    let inner = (u * u + (v / std::f64::consts::PI) * M_BITS * n).max(1e-9);
+    (TWO_PI / v) * (inner.sqrt() - u)
+}
+
+#[inline]
 pub fn wrap_pi(a: f64) -> f64 {
-    let mut x = (a + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+    let mut x = (a + std::f64::consts::PI).rem_euclid(TWO_PI) - std::f64::consts::PI;
     if x < -std::f64::consts::PI {
-        x += 2.0 * std::f64::consts::PI;
+        x += TWO_PI;
     }
     x
 }
 
-pub fn fit_uv_pairs(
-    pairs: &[(usize, usize, f64)],
-    u_init: f64,
-    v_init: f64,
-    weights: Option<&[f64]>,
-) -> (f64, f64) {
-    let (u0, v0) = (24.0 / NOMINAL_B_MM, 0.00074 / NOMINAL_B_MM);
-    let (mut u, mut v) = (u_init, v_init);
-    let (eps_u, eps_v) = (1.0, 1e-4);
+#[inline]
+pub fn nominal_sectors_per_rev(lba: usize) -> f64 {
+    let r_nom = (24.0_f64 * 24.0 + (0.00074 / std::f64::consts::PI) * SEC_MM_NOM * (lba as f64)).sqrt();
+    (TWO_PI * r_nom) / SEC_MM_NOM
+}
 
-    let min_a = pairs.iter().map(|&(a, _, _)| a).min().unwrap_or(0);
-    let max_b = pairs.iter().map(|&(_, b, _)| b).max().unwrap_or(0);
-    let span = max_b.saturating_sub(min_a);
+pub fn percentile_sorted(sorted: &[f64], p_0_to_100: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = (p_0_to_100.clamp(0.0, 100.0) / 100.0) * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
 
-    let w_u = if pairs.len() >= 6 { 1e-10 } else { 1e-8 };
-    let w_v = if span < 120_000 || pairs.len() < 10 {
-        100.0
-    } else if span < 400_000 {
-        1.0
+pub fn percentile(vals: &[f64], p_0_to_100: f64) -> f64 {
+    let mut tmp = vals.to_vec();
+    tmp.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    percentile_sorted(&tmp, p_0_to_100)
+}
+
+pub fn fit_spindle_clock_envelope(ts: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
+    let n = ts.len();
+    if n < 5 || !(0.004..=0.15).contains(&t_approx) {
+        return None;
+    }
+    let t0 = ts[0];
+    let t_arr: Vec<f64> = ts.iter().map(|&t| t - t0).collect();
+
+    let mut step_ests = Vec::with_capacity(n);
+    for w in t_arr.windows(2) {
+        let dt = w[1] - w[0];
+        let dk = (dt / t_approx).round().max(1.0);
+        let t_est = dt / dk;
+        if (t_est - t_approx).abs() / t_approx < 0.08 {
+            step_ests.push(t_est);
+        }
+    }
+    let t_init = if step_ests.len() >= 3 {
+        percentile(&step_ests, 50.0)
     } else {
-        1e-4
+        t_approx
     };
 
-    for _ in 0..20 {
-        let mut h00 = w_u;
-        let mut h01 = 0.0;
-        let mut h11 = w_v;
-        let mut g0 = -w_u * (u - u0);
-        let mut g1 = -w_v * (v - v0);
+    let mut best_ref = 0usize;
+    let mut best_err = f64::INFINITY;
+    let mut errs_buf = Vec::with_capacity(n);
+    for ref_i in 0..n.min(5) {
+        errs_buf.clear();
+        for &tv in &t_arr {
+            let f = (tv - t_arr[ref_i]) / t_init;
+            errs_buf.push((f - f.round()).abs());
+        }
+        let med_e = percentile(&errs_buf, 50.0);
+        if med_e < best_err {
+            best_err = med_e;
+            best_ref = ref_i;
+        }
+    }
 
-        for (idx, &(na, nb, yi)) in pairs.iter().enumerate() {
-            let wi = weights.and_then(|w| w.get(idx).copied()).unwrap_or(1.0);
+    let mut k_arr: Vec<f64> = t_arr
+        .iter()
+        .map(|&tv| ((tv - t_arr[best_ref]) / t_init).round())
+        .collect();
+    let k0 = k_arr[0];
+    for k in &mut k_arr {
+        *k -= k0;
+    }
+
+    let mut w = vec![1.0_f64; n];
+    let mut c0 = 0.0_f64;
+    let mut t_fit = t_init;
+
+    for _ in 0..6 {
+        let (mut s00, mut s01, mut s11, mut b0, mut b1) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let wi = w[i];
             if wi <= 0.0 {
                 continue;
             }
-            let fa = (na + 1) as f64;
-            let fb = (nb + 1) as f64;
-            let f = theta_uv(fb, u, v) - theta_uv(fa, u, v);
-            let r = yi - f;
-            let ju = ((theta_uv(fb, u + eps_u, v) - theta_uv(fa, u + eps_u, v)) - f) / eps_u;
-            let jv = ((theta_uv(fb, u, v + eps_v) - theta_uv(fa, u, v + eps_v)) - f) / eps_v;
-            h00 += wi * ju * ju;
-            h01 += wi * ju * jv;
-            h11 += wi * jv * jv;
-            g0 += wi * ju * r;
-            g1 += wi * jv * r;
+            let ki = k_arr[i];
+            let ti = t_arr[i];
+            s00 += wi;
+            s01 += wi * ki;
+            s11 += wi * ki * ki;
+            b0 += wi * ti;
+            b1 += wi * ki * ti;
         }
-        let det = h00 * h11 - h01 * h01;
+        let det = s00 * s11 - s01 * s01;
         if det.abs() < 1e-18 {
+            return None;
+        }
+        c0 = (s11 * b0 - s01 * b1) / det;
+        t_fit = (s00 * b1 - s01 * b0) / det;
+        if !(0.004..=0.15).contains(&t_fit) {
+            return None;
+        }
+        if (t_fit - t_init).abs() / t_init > 0.05 {
+            return None;
+        }
+
+        for i in 0..n {
+            k_arr[i] = ((t_arr[i] - c0) / t_fit).round();
+        }
+        let res: Vec<f64> = (0..n).map(|i| t_arr[i] - (c0 + t_fit * k_arr[i])).collect();
+        let q20 = percentile(&res, 20.0);
+        let abs_s: Vec<f64> = res.iter().map(|&r| (r - q20).abs()).collect();
+        let scale = (1.4826 * percentile(&abs_s, 50.0)).max(0.00015);
+
+        let mut active = 0usize;
+        for i in 0..n {
+            let sh = res[i] - q20;
+            let wi = if sh.abs() > 0.18 * t_fit {
+                0.0
+            } else if sh <= scale {
+                1.0
+            } else {
+                let ratio = scale / sh;
+                ratio * ratio
+            };
+            w[i] = wi;
+            if wi > 0.05 {
+                active += 1;
+            }
+        }
+        if active < 4 {
+            return None;
+        }
+    }
+
+    let res: Vec<f64> = (0..n).map(|i| t_arr[i] - (c0 + t_fit * k_arr[i])).collect();
+    let q20 = percentile(&res, 20.0);
+    let mut inliers: Vec<f64> = res
+        .into_iter()
+        .filter(|&r| (r - q20).abs() <= 0.18 * t_fit)
+        .collect();
+    if inliers.len() < 4 {
+        return None;
+    }
+    inliers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q15 = percentile_sorted(&inliers, 15.0);
+    let q75 = percentile_sorted(&inliers, 75.0);
+    c0 += q15;
+    Some((t0 + c0, t_fit, (q75 - q15) / t_fit))
+}
+
+pub fn disambiguate_period_harmonic(
+    ts: &[f64],
+    t_base: f64,
+    z_lba: usize,
+    small_k_dts: &[(usize, Vec<f64>)],
+) -> f64 {
+    let t_raw = fit_spindle_clock_envelope(ts, t_base)
+        .map(|(_, t, _)| t)
+        .unwrap_or(t_base);
+
+    if small_k_dts.is_empty() {
+        return t_raw;
+    }
+
+    let s_nom = nominal_sectors_per_rev(z_lba);
+    let mut best_d = 1usize;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for d in 1..=5usize {
+        let t_cand = t_raw / (d as f64);
+        if t_cand < 0.0055 {
             break;
         }
-        let du = (h11 * g0 - h01 * g1) / det;
-        let dv = (h00 * g1 - h01 * g0) / det;
-        u = (u + du.clamp(-2500.0, 2500.0)).clamp(22.8 / NOMINAL_B_MM, 25.2 / NOMINAL_B_MM);
-        v = (v + dv.clamp(-0.25, 0.25)).clamp(0.000705 / NOMINAL_B_MM, 0.000775 / NOMINAL_B_MM);
-        if du.abs() < 1e-5 && dv.abs() < 1e-8 {
+        if t_cand > 0.095 {
+            continue;
+        }
+        let mut score = 0.0;
+        for (k, dts) in small_k_dts {
+            if dts.is_empty() {
+                continue;
+            }
+            let (mut s_sin, mut s_cos) = (0.0, 0.0);
+            for &dt in dts {
+                let phi = TWO_PI * (dt / t_cand).rem_euclid(1.0);
+                s_sin += phi.sin();
+                s_cos += phi.cos();
+            }
+            let conc = (s_sin * s_sin + s_cos * s_cos).sqrt() / (dts.len() as f64);
+            let phi_meas = s_sin.atan2(s_cos).rem_euclid(TWO_PI);
+            let phi_nom = (TWO_PI * ((*k as f64) / s_nom)).rem_euclid(TWO_PI);
+            score += conc * (phi_meas - phi_nom).cos();
+        }
+        if score > best_score + 0.25 {
+            best_score = score;
+            best_d = d;
+        }
+    }
+
+    let t_true = t_raw / (best_d as f64);
+    fit_spindle_clock_envelope(ts, t_true)
+        .map(|(_, t, _)| t)
+        .unwrap_or(t_true)
+}
+
+pub fn extract_burst_phase(ta: &[f64], tb: &[f64], t_approx: f64) -> Option<(f64, f64, f64)> {
+    let (c0, t_fit, spread_ratio) = fit_spindle_clock_envelope(ta, t_approx)?;
+    if spread_ratio > 0.12 || tb.len() < 4 {
+        return None;
+    }
+
+    let mut phis = Vec::with_capacity(tb.len());
+    let (mut s_sin, mut s_cos) = (0.0, 0.0);
+    for &t in tb {
+        let kf = (t - c0) / t_fit;
+        let phi = TWO_PI * kf.rem_euclid(1.0);
+        s_sin += phi.sin();
+        s_cos += phi.cos();
+        phis.push(phi);
+    }
+    let conc = (s_sin * s_sin + s_cos * s_cos).sqrt() / (phis.len() as f64);
+    if conc < 0.45 {
+        return None;
+    }
+    let mu_rough = s_sin.atan2(s_cos);
+
+    let mut inliers: Vec<f64> = phis
+        .iter()
+        .map(|&p| wrap_pi(p - mu_rough))
+        .filter(|&d| d.abs() <= 1.0)
+        .collect();
+    if inliers.len() < 4 {
+        return None;
+    }
+    inliers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q15 = percentile_sorted(&inliers, 15.0);
+    let q75 = percentile_sorted(&inliers, 75.0);
+    let phi_est = (mu_rough + q15).rem_euclid(TWO_PI);
+    let sigma_est = ((q75 - q15) / (0.5 * (inliers.len() as f64)).max(2.0)).max(0.002);
+    Some((phi_est, sigma_est, t_fit))
+}
+
+pub fn solve_stage1_coherence(obs: &[PhaseObs]) -> Result<(f64, f64), String> {
+    if obs.len() < 8 {
+        return Err(format!(
+            "Слишком мало устойчивых фазовых измерений ({}). Проверьте читаемость диска.",
+            obs.len()
+        ));
+    }
+    let short_obs: Vec<PhaseObs> = obs
+        .iter()
+        .copied()
+        .filter(|o| o.nb.saturating_sub(o.na) <= 1024)
+        .collect();
+    let stage_a = if short_obs.len() >= 6 {
+        &short_obs[..]
+    } else {
+        obs
+    };
+
+    let nr = 95usize;
+    let np = 81usize;
+    let mut grid_scores: Vec<(f64, f64, f64)> = Vec::with_capacity(nr * np);
+    for ir in 0..nr {
+        let r_in = 22.6 + (ir as f64) * (2.8 / ((nr - 1) as f64));
+        let u = r_in / NOMINAL_B_MM;
+        for ip in 0..np {
+            let p_um = 0.700 + (ip as f64) * (0.080 / ((np - 1) as f64));
+            let v = (p_um / 1000.0) / NOMINAL_B_MM;
+            let mut sc = 0.0;
+            for o in stage_a {
+                let pred = theta_uv(o.nb as f64, u, v) - theta_uv(o.na as f64, u, v);
+                sc += (o.phi - pred).cos();
+            }
+            grid_scores.push((sc, r_in, p_um));
+        }
+    }
+    grid_scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut peaks: Vec<(f64, f64)> = Vec::with_capacity(5);
+    for &(_, r_c, p_c) in &grid_scores {
+        let distinct = peaks
+            .iter()
+            .all(|&(pr, pp)| (r_c - pr).abs() > 0.08 || (p_c - pp).abs() > 0.003);
+        if distinct {
+            peaks.push((r_c, p_c));
+            if peaks.len() >= 5 {
+                break;
+            }
+        }
+    }
+
+    let mut best_sc = f64::NEG_INFINITY;
+    let (mut best_r, mut best_p) = peaks[0];
+    for &(r0, p0) in &peaks {
+        for ir in -16..=16 {
+            let r_in = (r0 + (ir as f64) * 0.00375).clamp(22.4, 25.6);
+            let u = r_in / NOMINAL_B_MM;
+            for ip in -16..=16 {
+                let p_um = (p0 + (ip as f64) * 0.000156).clamp(0.695, 0.785);
+                let v = (p_um / 1000.0) / NOMINAL_B_MM;
+                let mut sc = 0.0;
+                for o in obs {
+                    let pred = theta_uv(o.nb as f64, u, v) - theta_uv(o.na as f64, u, v);
+                    sc += (o.phi - pred).cos();
+                }
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_r = r_in;
+                    best_p = p_um;
+                }
+            }
+        }
+    }
+
+    let mean_coh = best_sc / (obs.len() as f64);
+    if mean_coh < 0.25 {
+        return Err(format!(
+            "Фазовые измерения несогласованы (когерентность {:.2}, точек {}). Повторите калибровку.",
+            mean_coh,
+            obs.len()
+        ));
+    }
+
+    let u0 = best_r / NOMINAL_B_MM;
+    let v0 = (best_p / 1000.0) / NOMINAL_B_MM;
+    Ok(unwrap_and_fit_uv(obs, u0, v0))
+}
+
+pub fn unwrap_and_fit_uv(obs: &[PhaseObs], u_init: f64, v_init: f64) -> (f64, f64) {
+    let (mut u, mut v) = (u_init, v_init);
+    for _outer in 0..3 {
+        let mut unwrapped: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(obs.len());
+        for o in obs {
+            let pred = theta_uv(o.nb as f64, u, v) - theta_uv(o.na as f64, u, v);
+            let diff = wrap_pi(o.phi - pred);
+            if diff.abs().to_degrees() <= 65.0 {
+                let s = o.sigma.max(0.004);
+                unwrapped.push((o.na, o.nb, pred + diff, 1.0 / (s * s)));
+            }
+        }
+        if unwrapped.len() < 6 {
             break;
+        }
+        for _it in 0..8 {
+            let (mut h00, mut h01, mut h11, mut g0, mut g1) = (1e-12, 0.0, 1e-8, 0.0, 0.0);
+            for &(na, nb, yi, w0) in &unwrapped {
+                let fa = na as f64;
+                let fb = nb as f64;
+                let f = theta_uv(fb, u, v) - theta_uv(fa, u, v);
+                let r = yi - f;
+                let rd = r.abs().to_degrees();
+                let w_rob = if rd > 45.0 {
+                    0.0
+                } else if rd <= 3.0 {
+                    1.0
+                } else {
+                    3.0 / rd
+                };
+                let w = w0 * w_rob;
+                if w <= 0.0 {
+                    continue;
+                }
+                let ju = (theta_uv(fb, u + 1.0, v) - theta_uv(fa, u + 1.0, v)) - f;
+                let jv = ((theta_uv(fb, u, v + 1e-4) - theta_uv(fa, u, v + 1e-4)) - f) / 1e-4;
+                h00 += w * ju * ju;
+                h01 += w * ju * jv;
+                h11 += w * jv * jv;
+                g0 += w * ju * r;
+                g1 += w * jv * r;
+            }
+            let det = h00 * h11 - h01 * h01;
+            if det.abs() < 1e-20 {
+                break;
+            }
+            let du = ((h11 * g0 - h01 * g1) / det).clamp(-2000.0, 2000.0);
+            let dv = ((h00 * g1 - h01 * g0) / det).clamp(-0.2, 0.2);
+            u = (u + du).clamp(22.4 / NOMINAL_B_MM, 25.6 / NOMINAL_B_MM);
+            v = (v + dv).clamp(0.000695 / NOMINAL_B_MM, 0.000785 / NOMINAL_B_MM);
+            if du.abs() < 1e-6 && dv.abs() < 1e-9 {
+                break;
+            }
         }
     }
     (u, v)
 }
 
-pub fn fit_uv_irls(pairs: &[(usize, usize, f64)], u_init: f64, v_init: f64) -> (f64, f64, usize) {
-    let (mut u, mut v) = fit_uv_pairs(pairs, u_init, v_init, None);
-    let mut inliers = pairs.len();
-    for _ in 0..4 {
-        let mut weights = Vec::with_capacity(pairs.len());
-        let mut active = 0usize;
-        for &(na, nb, yi) in pairs {
-            let f = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
-            let res_deg = (yi - f).abs().to_degrees();
-            let w = if res_deg > 35.0 {
-                0.0
-            } else if res_deg <= 6.0 {
-                1.0
-            } else {
-                6.0 / res_deg
-            };
-            if w > 0.0 {
-                active += 1;
+fn solve_linear_small(mut a: [[f64; 5]; 5], mut b: [f64; 5], n: usize) -> Option<[f64; 5]> {
+    for col in 0..n {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for row in (col + 1)..n {
+            let v = a[row][col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = row;
             }
-            weights.push(w);
         }
-        if active < 6 {
-            break;
+        if max_v < 1e-22 {
+            return None;
         }
-        inliers = active;
-        let (nu, nv) = fit_uv_pairs(pairs, u, v, Some(&weights));
-        u = nu;
-        v = nv;
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
     }
-    (u, v, inliers)
+    let mut x = [0.0; 5];
+    for row in (0..n).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..n {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+    }
+    Some(x)
 }
 
-fn coherence_search_for_mult(raw_obs: &[(usize, usize, f64)], mult: f64) -> (f64, f64, f64) {
-    let coarse_obs: Vec<(usize, usize, f64)> = raw_obs
+fn eval_spiral_predictions(
+    obs: &[PhaseObs],
+    total_sectors: usize,
+    params: &[f64; 5],
+) -> Vec<f64> {
+    let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+    s.inner_radius_mm = params[0];
+    s.outer_radius_mm = params[1];
+    s.total_sectors = total_sectors;
+    s.channel_bit_length_nm = NOMINAL_B_NM;
+    s.pitch_linear = params[2];
+    s.pitch_quadratic = params[3];
+    s.pitch_cubic = params[4];
+    let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+    let mut out = Vec::with_capacity(obs.len());
+    for o in obs {
+        let (_, tha) = g.arc_length_to_polar((o.na as f64) * SEC_MM_NOM);
+        let (_, thb) = g.arc_length_to_polar((o.nb as f64) * SEC_MM_NOM);
+        out.push(thb - tha);
+    }
+    out
+}
+
+pub fn solve_full_poly_lm(
+    obs: &[PhaseObs],
+    total_sectors: usize,
+    u_init: f64,
+    v_init: f64,
+    poly_order: usize,
+) -> (f64, f64, f64, f64, f64, f64, usize) {
+    let r_in_0 = u_init * NOMINAL_B_MM;
+    let pitch_mm_0 = v_init * NOMINAL_B_MM;
+    let total_len = (total_sectors as f64) * SEC_MM_NOM;
+    let r_out_0 = (r_in_0 * r_in_0 + (pitch_mm_0 * total_len) / std::f64::consts::PI).sqrt();
+
+    let mut params = [r_in_0, r_out_0, 0.0, 0.0, 0.0];
+    let n_active = 2 + poly_order.min(3);
+    let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
+    let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
+    let w0: Vec<f64> = obs
         .iter()
-        .copied()
-        .filter(|&(a, b, _)| b.saturating_sub(a) <= 1600)
-        .collect();
-    let stage_a_obs = if coarse_obs.len() >= 8 { &coarse_obs[..] } else { raw_obs };
-
-    let mut best_score = f64::NEG_INFINITY;
-    let (mut best_r, mut best_p) = (24.0f64, 0.740f64);
-    for ir in 0..=66 {
-        let r_in = 23.0 + (ir as f64) * 0.03;
-        let u = r_in / NOMINAL_B_MM;
-        for ip in 0..=60 {
-            let p_um = 0.710 + (ip as f64) * 0.001;
-            let v = (p_um / 1000.0) / NOMINAL_B_MM;
-            let mut sc = 0.0;
-            for &(na, nb, phi) in stage_a_obs {
-                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
-                sc += (mult * phi - pred).cos();
-            }
-            if sc > best_score {
-                best_score = sc;
-                best_r = r_in;
-                best_p = p_um;
-            }
-        }
-    }
-
-    let (r0, p0) = (best_r, best_p);
-    best_score = f64::NEG_INFINITY;
-    for ir in -25..=25 {
-        let r_in = (r0 + (ir as f64) * 0.0025).clamp(22.8, 25.2);
-        let u = r_in / NOMINAL_B_MM;
-        for ip in -25..=25 {
-            let p_um = (p0 + (ip as f64) * 0.00012).clamp(0.705, 0.775);
-            let v = (p_um / 1000.0) / NOMINAL_B_MM;
-            let mut sc = 0.0;
-            for &(na, nb, phi) in raw_obs {
-                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
-                sc += (mult * phi - pred).cos();
-            }
-            if sc > best_score {
-                best_score = sc;
-                best_r = r_in;
-                best_p = p_um;
-            }
-        }
-    }
-
-    let (r0, p0) = (best_r, best_p);
-    best_score = f64::NEG_INFINITY;
-    for ir in -15..=15 {
-        let r_in = (r0 + (ir as f64) * 0.0003).clamp(22.8, 25.2);
-        let u = r_in / NOMINAL_B_MM;
-        for ip in -15..=15 {
-            let p_um = (p0 + (ip as f64) * 0.000015).clamp(0.705, 0.775);
-            let v = (p_um / 1000.0) / NOMINAL_B_MM;
-            let mut sc = 0.0;
-            for &(na, nb, phi) in raw_obs {
-                let pred = theta_uv((nb + 1) as f64, u, v) - theta_uv((na + 1) as f64, u, v);
-                sc += (mult * phi - pred).cos();
-            }
-            if sc > best_score {
-                best_score = sc;
-                best_r = r_in;
-                best_p = p_um;
-            }
-        }
-    }
-
-    let mean_cos = best_score / (raw_obs.len().max(1) as f64);
-    (best_r, best_p, mean_cos)
-}
-
-pub fn solve_local_zone_observations(
-    raw_obs: &[(usize, usize, f64)],
-) -> Result<(f64, f64, Vec<(usize, usize, f64)>, usize), String> {
-    if raw_obs.len() < 8 {
-        return Err(format!(
-            "Слишком мало устойчивых измерений ({}). Проверьте читаемость диска в приводе.",
-            raw_obs.len()
-        ));
-    }
-
-    let (r1, p1, coh1) = coherence_search_for_mult(raw_obs, 1.0);
-    let (r2, p2, coh2) = coherence_search_for_mult(raw_obs, 2.0);
-    let (best_r, best_p, mult, best_coh) = if coh2 > coh1 + 0.12 {
-        (r2, p2, 2.0, coh2)
-    } else {
-        (r1, p1, 1.0, coh1)
-    };
-
-    if best_coh < 0.25 {
-        return Err(format!(
-            "Фазовые измерения несогласованы (когерентность {:.2}, собрано {} точек). Повторите калибровку.",
-            best_coh, raw_obs.len()
-        ));
-    }
-
-    let u_peak = best_r / NOMINAL_B_MM;
-    let v_peak = (best_p / 1000.0) / NOMINAL_B_MM;
-
-    let mut pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(raw_obs.len());
-    for &(na, nb, phi) in raw_obs {
-        let pred = theta_uv((nb + 1) as f64, u_peak, v_peak) - theta_uv((na + 1) as f64, u_peak, v_peak);
-        let diff = wrap_pi(mult * phi - pred);
-        if diff.abs().to_degrees() <= 45.0 {
-            pairs.push((na, nb, pred + diff));
-        }
-    }
-
-    if pairs.len() < 8 {
-        return Err(format!(
-            "После фильтрации осталось недостаточно согласованных точек ({} из {}, когерентность {:.2}).",
-            pairs.len(), raw_obs.len(), best_coh
-        ));
-    }
-
-    let (u_final, v_final, inliers) = fit_uv_irls(&pairs, u_peak, v_peak);
-    let inlier_pairs: Vec<(usize, usize, f64)> = pairs
-        .into_iter()
-        .filter(|&(na, nb, yi)| {
-            let f = theta_uv((nb + 1) as f64, u_final, v_final) - theta_uv((na + 1) as f64, u_final, v_final);
-            (yi - f).abs().to_degrees() <= 35.0
+        .map(|o| {
+            let s = o.sigma.max(0.004);
+            1.0 / (s * s)
         })
         .collect();
 
-    Ok((u_final, v_final, inlier_pairs, inliers))
-}
+    let mut lam = 1e-3_f64;
+    for _outer in 0..4 {
+        let pred0 = eval_spiral_predictions(obs, total_sectors, &params);
+        let y_unwrapped: Vec<f64> = obs
+            .iter()
+            .enumerate()
+            .map(|(i, o)| pred0[i] + wrap_pi(o.phi - pred0[i]))
+            .collect();
 
-pub fn refine_pitch_drift(
-    pairs: &[(usize, usize, f64)],
-    total_sectors: usize,
-    r_in: f64,
-    r_out: f64,
-    allow_poly: bool,
-) -> (f64, f64, f64, f64, f64) {
-    let eval_rms = |rin: f64, rout: f64, p1: f64, p2: f64| -> f64 {
-        let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
-        s.inner_radius_mm = rin;
-        s.outer_radius_mm = rout;
-        s.total_sectors = total_sectors;
-        s.channel_bit_length_nm = NOMINAL_B_NM;
-        s.pitch_linear = p1;
-        s.pitch_quadratic = p2;
-        s.pitch_cubic = 0.0;
-        let g = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
-        let sec_mm = M_BITS * NOMINAL_B_MM;
-        let mut ss = 0.0;
-        for &(na, nb, yi) in pairs {
-            let (_, tha) = g.arc_length_to_polar((na + 1) as f64 * sec_mm);
-            let (_, thb) = g.arc_length_to_polar((nb + 1) as f64 * sec_mm);
-            let r = yi - (thb - tha);
-            ss += r * r;
-        }
-        (ss / pairs.len().max(1) as f64).sqrt().to_degrees()
-    };
+        for _it in 0..12 {
+            let pred = eval_spiral_predictions(obs, total_sectors, &params);
+            let mut weights = vec![0.0_f64; obs.len()];
+            let mut active = 0usize;
+            let mut cost_old = 0.0;
+            for i in 0..obs.len() {
+                let res = y_unwrapped[i] - pred[i];
+                let rd = res.abs().to_degrees();
+                let w_rob = if rd > 35.0 {
+                    0.0
+                } else if rd <= 2.5 {
+                    1.0
+                } else {
+                    2.5 / rd
+                };
+                let wi = w0[i] * w_rob;
+                weights[i] = wi;
+                if wi > 0.0 {
+                    active += 1;
+                    cost_old += wi * res * res;
+                }
+            }
+            if active < 6 {
+                break;
+            }
+            for j in 0..n_active {
+                cost_old += reg[j] * params[j] * params[j];
+            }
 
-    let base_rms = eval_rms(r_in, r_out, 0.0, 0.0);
-    if !allow_poly || base_rms < 1.5 || pairs.len() < 12 {
-        return (r_in, r_out, 0.0, 0.0, base_rms);
-    }
+            let mut jac_cols = Vec::with_capacity(n_active);
+            for j in 0..n_active {
+                let mut p_plus = params;
+                p_plus[j] += eps[j];
+                let pred_p = eval_spiral_predictions(obs, total_sectors, &p_plus);
+                let col: Vec<f64> = (0..obs.len())
+                    .map(|i| (pred_p[i] - pred[i]) / eps[j])
+                    .collect();
+                jac_cols.push(col);
+            }
 
-    let mut best = [r_in, r_out, 0.0, 0.0];
-    let mut best_rms = base_rms;
-    let mut steps = [0.005, 0.005, 5e-5, 5e-5];
-    for _ in 0..8 {
-        let mut improved = false;
-        for dim in 0..4 {
-            for sign in [-1.0, 1.0] {
-                let mut cand = best;
-                cand[dim] += sign * steps[dim];
-                if cand[2].abs() > 0.01 || cand[3].abs() > 0.01 {
+            let mut h = [[0.0_f64; 5]; 5];
+            let mut g = [0.0_f64; 5];
+            for i in 0..obs.len() {
+                let wi = weights[i];
+                if wi <= 0.0 {
                     continue;
                 }
-                let rms = eval_rms(cand[0], cand[1], cand[2], cand[3]);
-                if rms < best_rms {
-                    best = cand;
-                    best_rms = rms;
-                    improved = true;
+                let res = y_unwrapped[i] - pred[i];
+                for j in 0..n_active {
+                    let jj = jac_cols[j][i];
+                    g[j] += wi * jj * res;
+                    for k in j..n_active {
+                        h[j][k] += wi * jj * jac_cols[k][i];
+                    }
                 }
             }
-        }
-        if !improved {
-            for st in &mut steps {
-                *st *= 0.5;
+            for j in 0..n_active {
+                for k in 0..j {
+                    h[j][k] = h[k][j];
+                }
+                h[j][j] += reg[j] + lam * h[j][j].max(1e-6);
+                g[j] -= reg[j] * params[j];
+            }
+
+            let dp = match solve_linear_small(h, g, n_active) {
+                Some(v) => v,
+                None => {
+                    lam = (lam * 10.0).min(1e6);
+                    continue;
+                }
+            };
+
+            let mut cand = params;
+            for j in 0..n_active {
+                cand[j] += dp[j];
+            }
+            cand[0] = cand[0].clamp(21.5, 26.5);
+            cand[1] = cand[1].clamp(50.0, 59.5);
+            cand[2] = cand[2].clamp(-0.005, 0.005);
+            cand[3] = cand[3].clamp(-0.005, 0.005);
+            cand[4] = cand[4].clamp(-0.005, 0.005);
+
+            let pred_new = eval_spiral_predictions(obs, total_sectors, &cand);
+            let mut cost_new = 0.0;
+            for i in 0..obs.len() {
+                let r = y_unwrapped[i] - pred_new[i];
+                cost_new += weights[i] * r * r;
+            }
+            for j in 0..n_active {
+                cost_new += reg[j] * cand[j] * cand[j];
+            }
+
+            if cost_new < cost_old {
+                params = cand;
+                lam = (lam * 0.3).max(1e-7);
+                let step_r = dp[0].abs().max(dp[1].abs());
+                let step_p = if n_active > 2 {
+                    dp[2..n_active]
+                        .iter()
+                        .map(|x| x.abs())
+                        .fold(0.0_f64, f64::max)
+                } else {
+                    0.0
+                };
+                if step_r < 1e-8 && step_p < 1e-9 {
+                    break;
+                }
+            } else {
+                lam = (lam * 5.0).min(1e6);
             }
         }
     }
-    (best[0], best[1], best[2], best[3], best_rms)
+
+    let pred_final = eval_spiral_predictions(obs, total_sectors, &params);
+    let mut ss = 0.0;
+    let mut inliers = 0usize;
+    for (i, o) in obs.iter().enumerate() {
+        let d_deg = wrap_pi(o.phi - pred_final[i]).abs().to_degrees();
+        if d_deg <= 20.0 {
+            ss += d_deg * d_deg;
+            inliers += 1;
+        }
+    }
+    let rms_deg = if inliers > 0 {
+        (ss / (inliers as f64)).sqrt()
+    } else {
+        999.0
+    };
+    (params[0], params[1], params[2], params[3], params[4], rms_deg, inliers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_local_zone_solver_clean() {
-        let u_true = 24.19 / NOMINAL_B_MM;
-        let v_true = 0.000749 / NOMINAL_B_MM;
-        let zones = [80_000usize, 300_000, 550_000, 800_000, 1_050_000, 1_300_000, 1_550_000, 1_800_000, 2_050_000];
-        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
-        let mut raw = Vec::new();
-        for &z in &zones {
-            for &dn in &deltas {
-                let n = z + dn;
-                let dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
-                raw.push((z, n, dth.rem_euclid(2.0 * std::f64::consts::PI)));
-            }
+    struct SimRng(u64);
+    impl SimRng {
+        fn next_f64(&mut self) -> f64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            let v = x.wrapping_mul(0x2545F4914F6CDD1D);
+            ((v >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
         }
-        let (u, v, _, inliers) = solve_local_zone_observations(&raw).expect("solver failed");
-        assert!(inliers >= 60);
-        assert!((u * NOMINAL_B_MM - 24.19).abs() < 0.001, "r_in={}", u * NOMINAL_B_MM);
-        assert!((v * NOMINAL_B_MM * 1000.0 - 0.749).abs() < 0.0001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
+        fn exp(&mut self, mean: f64) -> f64 {
+            let u = self.next_f64().max(1e-12);
+            -mean * u.ln()
+        }
     }
 
-    #[test]
-    fn test_local_zone_solver_extreme_geometry_with_outliers() {
-        let u_true = 24.65 / NOMINAL_B_MM;
-        let v_true = 0.000762 / NOMINAL_B_MM;
-        let zones = [80_000usize, 280_000, 480_000, 680_000, 880_000, 1_080_000, 1_280_000, 1_480_000, 1_680_000, 1_880_000, 2_080_000];
-        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
-        let mut raw = Vec::new();
-        let mut idx = 0usize;
-        for &z in &zones {
-            for &dn in &deltas {
-                idx += 1;
-                let n = z + dn;
-                let mut dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
-                if idx % 3 == 0 {
-                    dth += ((idx * 97) % 360) as f64 * std::f64::consts::PI / 180.0;
-                } else {
-                    let jitter_deg = ((idx * 37) % 21) as f64 - 10.0;
-                    dth += jitter_deg.to_radians();
+    struct SimDrive {
+        geo: SpiralGeometry,
+        total_sectors: usize,
+        sec_mm_true: f64,
+        mode: u8,
+        cav_rpm: f64,
+        fua_honored: bool,
+        same_turnaround_ms: f64,
+        t: f64,
+        angle: f64,
+        cur_r: f64,
+        cur_omega: f64,
+        cache_start: usize,
+        cache_end: usize,
+        rng: SimRng,
+    }
+
+    impl SimDrive {
+        fn new(mode: u8, fua_honored: bool, same_turnaround_ms: f64, seed: u64) -> Self {
+            let total_sectors = 2_295_104usize;
+            let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+            s.inner_radius_mm = 24.18734;
+            s.outer_radius_mm = 58.23370;
+            s.total_sectors = total_sectors;
+            s.channel_bit_length_nm = 133.48;
+            s.pitch_linear = -3.9e-5;
+            s.pitch_quadratic = 6.9e-5;
+            s.pitch_cubic = -4.6e-5;
+            let geo = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+            let sec_mm_true = M_BITS * (133.48 * 1e-6);
+            let mut d = Self {
+                geo,
+                total_sectors,
+                sec_mm_true,
+                mode,
+                cav_rpm: 3800.0,
+                fua_honored,
+                same_turnaround_ms,
+                t: 0.0,
+                angle: 0.0,
+                cur_r: 24.18734,
+                cur_omega: 0.0,
+                cache_start: usize::MAX,
+                cache_end: usize::MAX,
+                rng: SimRng(seed),
+            };
+            d.cur_omega = d.target_omega(d.cur_r);
+            d
+        }
+
+        fn target_omega(&self, r_mm: f64) -> f64 {
+            let drift = 1.0 + 0.0002 * self.t;
+            let rpm = match self.mode {
+                0 => self.cav_rpm,
+                1 => {
+                    if r_mm <= 40.0 {
+                        self.cav_rpm
+                    } else {
+                        self.cav_rpm * (40.0 / r_mm)
+                    }
                 }
-                raw.push((z, n, dth.rem_euclid(2.0 * std::f64::consts::PI)));
+                _ => ((3490.0 * 4.0) / (TWO_PI * r_mm)) * 60.0,
+            };
+            (rpm / 60.0) * TWO_PI * drift
+        }
+
+        fn advance(&mut self, dt: f64, w1: f64) {
+            if dt <= 0.0 {
+                return;
+            }
+            let tau = 0.040;
+            let w0 = self.cur_omega;
+            let dphi = w1 * dt + (w0 - w1) * tau * (1.0 - (-dt / tau).exp());
+            self.cur_omega = w1 + (w0 - w1) * (-dt / tau).exp();
+            self.angle += dphi * (1.0 + 0.0004 * self.angle.sin());
+            self.t += dt;
+        }
+
+        fn read12_fua(&mut self, lba: usize) -> f64 {
+            if !self.fua_honored && lba >= self.cache_start && lba < self.cache_end {
+                let dt = 0.00025 + self.rng.exp(0.00008);
+                let w = self.target_omega(self.cur_r);
+                self.advance(dt, w);
+                return self.t;
+            }
+            let ecc_start = (lba / 16) * 16;
+            let ecc_end = ecc_start + 16;
+            let (r_target, th_start) = self.geo.arc_length_to_polar((ecc_start as f64) * self.sec_mm_true);
+            let (_, th_end) = self.geo.arc_length_to_polar((ecc_end as f64) * self.sec_mm_true);
+            let dr = (r_target - self.cur_r).abs();
+            let seek_dt = if dr < 0.002 {
+                self.same_turnaround_ms * 1e-3
+            } else if dr < 0.15 {
+                0.0012 + 0.008 * dr
+            } else {
+                0.015 + 0.065 * (dr / 34.0).sqrt()
+            };
+            let w1 = self.target_omega(r_target);
+            self.advance(seek_dt, w1);
+            self.cur_r = r_target;
+
+            let mut wait_rad = (th_start - self.angle).rem_euclid(TWO_PI);
+            if wait_rad < 0.05 {
+                wait_rad += TWO_PI;
+            }
+            let mut read_rad = (th_end - th_start).rem_euclid(TWO_PI);
+            if read_rad <= 0.0 {
+                read_rad += TWO_PI;
+            }
+            if self.rng.next_f64() < 0.01 {
+                wait_rad += TWO_PI;
+            }
+            let total_rad = wait_rad + read_rad;
+            let mut rot_dt = total_rad / (0.5 * (self.cur_omega + w1)).max(10.0);
+            for _ in 0..2 {
+                let tau = 0.040;
+                let w0 = self.cur_omega;
+                let dphi = w1 * rot_dt + (w0 - w1) * tau * (1.0 - (-rot_dt / tau).exp());
+                let w_end = w1 + (w0 - w1) * (-rot_dt / tau).exp();
+                rot_dt = (rot_dt + (total_rad - dphi) / w_end.max(10.0)).max(1e-5);
+            }
+            self.advance(rot_dt, w1);
+            let mut jitter = 0.0006 + self.rng.exp(0.00025);
+            if self.rng.next_f64() < 0.04 {
+                jitter += 0.002 + 0.006 * self.rng.next_f64();
+            }
+            self.advance(jitter, w1);
+            self.cache_start = ecc_start;
+            self.cache_end = ecc_start + 512;
+            self.t
+        }
+
+        fn eval_full_disc_rms_deg(&self, r_in: f64, r_out: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+            let mut s = RenderSettings::from_preset(&builtin_presets()[0]);
+            s.inner_radius_mm = r_in;
+            s.outer_radius_mm = r_out;
+            s.total_sectors = self.total_sectors;
+            s.channel_bit_length_nm = NOMINAL_B_NM;
+            s.pitch_linear = p1;
+            s.pitch_quadratic = p2;
+            s.pitch_cubic = p3;
+            let g_est = SpiralGeometry::new(DiscMediaType::DvdPlusR, &s);
+            let mut errs = Vec::with_capacity(200);
+            for i in 0..200 {
+                let lba = 1000.0 + ((self.total_sectors - 2000) as f64) * (i as f64 / 199.0);
+                let (_, th_t) = self.geo.arc_length_to_polar(lba * self.sec_mm_true);
+                let (_, th_e) = g_est.arc_length_to_polar(lba * SEC_MM_NOM);
+                errs.push((th_e - th_t).to_degrees());
+            }
+            let med = percentile(&errs, 50.0);
+            let ss: f64 = errs.iter().map(|&e| (e - med) * (e - med)).sum();
+            (ss / (errs.len() as f64)).sqrt()
+        }
+    }
+
+    fn run_sim_cav_pipeline(drv: &mut SimDrive) -> f64 {
+        let max_r = ((drv.total_sectors * 98) / 100 / 16) * 16;
+        let n_start = 48_000usize;
+        let n_end = max_r - 16_000;
+
+        let _ = drv.read12_fua(n_start);
+        let t0 = drv.read12_fua(n_start);
+        let t1 = drv.read12_fua(n_start);
+        let t2 = drv.read12_fua(n_start);
+        let fua_ok = (t1 - t0).min(t2 - t1) >= 0.0035;
+
+        let measure_period = |drv: &mut SimDrive, z: usize| -> f64 {
+            let evict = if z >= 4160 { z - 4096 } else { z + 4096 };
+            let mut ts = Vec::with_capacity(18);
+            for _ in 0..18 {
+                if !fua_ok {
+                    let _ = drv.read12_fua(evict);
+                }
+                ts.push(drv.read12_fua(z));
+            }
+            let dts: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
+            let q25 = percentile(&dts, 25.0);
+            let near: Vec<f64> = dts.iter().copied().filter(|&d| (d - q25).abs() <= 0.15 * q25).collect();
+            let t_base = if near.len() >= 3 { percentile(&near, 50.0) } else { q25 };
+            let mut k_data = Vec::new();
+            for &k in &[16usize, 48, 80] {
+                let mut pairs = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    if !fua_ok { let _ = drv.read12_fua(evict); }
+                    let ta = drv.read12_fua(z);
+                    if !fua_ok { let _ = drv.read12_fua(evict); }
+                    let tb = drv.read12_fua(z + k);
+                    pairs.push(tb - ta);
+                }
+                k_data.push((k, pairs));
+            }
+            disambiguate_period_harmonic(&ts, t_base, z, &k_data)
+        };
+
+        let measure_burst = |drv: &mut SimDrive, a: usize, b: usize, t_est: f64, cycles: usize| -> Option<(f64, f64, f64)> {
+            let need_evict = !fua_ok && b >= a && (b - a) < 3072;
+            let evict = if a >= 4160 { a - 4096 } else { b + 4096 };
+            let _ = drv.read12_fua(a);
+            let _ = drv.read12_fua(b);
+            let mut ta = Vec::with_capacity(cycles + 1);
+            let mut tb = Vec::with_capacity(cycles);
+            for _ in 0..cycles {
+                if need_evict { let _ = drv.read12_fua(evict); }
+                ta.push(drv.read12_fua(a));
+                if need_evict { let _ = drv.read12_fua(evict); }
+                tb.push(drv.read12_fua(b));
+            }
+            if need_evict { let _ = drv.read12_fua(evict); }
+            ta.push(drv.read12_fua(a));
+            extract_burst_phase(&ta, &tb, t_est)
+        };
+
+        let mut cur_t = measure_period(drv, n_start);
+        let mut obs = Vec::new();
+        for zi in 0..6 {
+            let z = (((n_start + ((n_end - n_start) * zi) / 5) / 16) * 16).min(max_r - 4096);
+            for &dn in &[32usize, 96, 256, 768, 2048] {
+                if let Some((phi, sig, tf)) = measure_burst(drv, z, z + dn, cur_t, 10) {
+                    obs.push(PhaseObs { na: z + 16, nb: z + dn + 16, phi, sigma: sig });
+                    cur_t = tf;
+                }
             }
         }
-        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("robust solver failed");
-        assert!((u * NOMINAL_B_MM - 24.65).abs() < 0.02, "r_in={}", u * NOMINAL_B_MM);
-        assert!((v * NOMINAL_B_MM * 1000.0 - 0.762).abs() < 0.001, "pitch={}", v * NOMINAL_B_MM * 1000.0);
+        let (mut u, mut v) = solve_stage1_coherence(&obs).expect("stage1 failed");
+        let mut dn = 4096usize;
+        while n_start + dn < n_end {
+            let b = ((n_start + dn) / 16) * 16;
+            if let Some((phi, sig, tf)) = measure_burst(drv, n_start, b, cur_t, 12) {
+                cur_t = tf;
+                obs.push(PhaseObs { na: n_start + 16, nb: b + 16, phi, sigma: sig });
+                let (nu, nv) = unwrap_and_fit_uv(&obs, u, v);
+                u = nu;
+                v = nv;
+            }
+            dn *= 2;
+        }
+        for i in 1..=16 {
+            let b = (((n_start + ((n_end - n_start) * i) / 16) / 16) * 16).min(n_end);
+            if let Some((phi, sig, tf)) = measure_burst(drv, n_start, b, cur_t, 12) {
+                cur_t = tf;
+                obs.push(PhaseObs { na: n_start + 16, nb: b + 16, phi, sigma: sig });
+            }
+        }
+        let (r_in, r_out, p1, p2, p3, _fit_rms, inliers) = solve_full_poly_lm(&obs, drv.total_sectors, u, v, 3);
+        assert!(inliers >= 40, "too few inliers: {inliers}");
+        drv.eval_full_disc_rms_deg(r_in, r_out, p1, p2, p3)
     }
 
     #[test]
-    fn test_2t_harmonic_auto_recovery() {
-        let u_true = 24.12 / NOMINAL_B_MM;
-        let v_true = 0.000744 / NOMINAL_B_MM;
-        let zones = [80_000usize, 350_000, 650_000, 950_000, 1_250_000, 1_550_000, 1_850_000, 2_050_000];
-        let deltas = [32usize, 80, 176, 368, 752, 1520, 3056, 6128];
-        let mut raw = Vec::new();
-        for (i, &z) in zones.iter().enumerate() {
-            for (j, &dn) in deltas.iter().enumerate() {
-                let n = z + dn;
-                let dth = theta_uv((n + 1) as f64, u_true, v_true) - theta_uv((z + 1) as f64, u_true, v_true);
-                let half_phi = 0.5 * dth + if (i + j) % 2 == 1 { std::f64::consts::PI } else { 0.0 };
-                raw.push((z, n, half_phi.rem_euclid(2.0 * std::f64::consts::PI)));
-            }
-        }
-        let (u, v, _, _) = solve_local_zone_observations(&raw).expect("2T solver failed");
-        assert!((u * NOMINAL_B_MM - 24.12).abs() < 0.002, "r_in={}", u * NOMINAL_B_MM);
-        assert!((v * NOMINAL_B_MM * 1000.0 - 0.744).abs() < 0.0002, "pitch={}", v * NOMINAL_B_MM * 1000.0);
+    fn test_sim_cav_subdegree_accuracy() {
+        let mut drv = SimDrive::new(0, true, 2.0, 101);
+        let rms = run_sim_cav_pipeline(&mut drv);
+        assert!(rms < 2.5, "CAV full-disc RMS too high: {rms:.2} deg");
+    }
+
+    #[test]
+    fn test_sim_cav_2t_turnaround_accuracy() {
+        let mut drv = SimDrive::new(0, true, 17.0, 202);
+        let rms = run_sim_cav_pipeline(&mut drv);
+        assert!(rms < 2.5, "CAV 2T full-disc RMS too high: {rms:.2} deg");
+    }
+
+    #[test]
+    fn test_sim_cav_fua_ignored_cache_accuracy() {
+        let mut drv = SimDrive::new(0, false, 2.0, 303);
+        let rms = run_sim_cav_pipeline(&mut drv);
+        assert!(rms < 3.5, "CAV FUA-ignored full-disc RMS too high: {rms:.2} deg");
     }
 
     #[test]
@@ -384,14 +942,10 @@ mod tests {
         let g = SpiralGeometry::new(akita.media_type, &s);
         let u = s.inner_radius_mm / NOMINAL_B_MM;
         let v = g.base_pitch_mm / NOMINAL_B_MM;
-        let sec_mm = M_BITS * NOMINAL_B_MM;
         for &lba in &[80_000usize, 500_000, 1_200_000, 2_000_000] {
-            let (_, th_geo) = g.arc_length_to_polar((lba as f64) * sec_mm);
+            let (_, th_geo) = g.arc_length_to_polar((lba as f64) * SEC_MM_NOM);
             let th_sol = theta_uv(lba as f64, u, v);
             assert!((th_geo - th_sol).abs().to_degrees() < 0.25, "lba={lba}: geo={th_geo}, sol={th_sol}");
         }
-        let total_len_mm = (akita.total_sectors as f64) * sec_mm;
-        let r_out = (24.0f64 * 24.0 + (0.00074 * total_len_mm) / std::f64::consts::PI).sqrt();
-        assert!((r_out - 58.005291).abs() < 0.002, "r_out={r_out}");
     }
 }

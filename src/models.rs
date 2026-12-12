@@ -14,6 +14,7 @@ pub struct CalibrationResult {
     pub pitch_um: f64,
     pub pitch_linear: f64,
     pub pitch_quadratic: f64,
+    pub pitch_cubic: f64,
     pub residual_rms_deg: f64,
 }
 

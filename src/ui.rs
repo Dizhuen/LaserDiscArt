@@ -77,7 +77,7 @@ impl LaserDiscApp {
             settings.channel_bit_length_nm = 133.33;
             settings.pitch_linear = saved.pitch_linear;
             settings.pitch_quadratic = saved.pitch_quadratic;
-            settings.pitch_cubic = 0.0;
+            settings.pitch_cubic = saved.pitch_cubic;
             let summary = format!(
                 "Загружена калибровка: r_in={:.5} мм, r_out={:.5} мм, шаг={:.5} мкм (RMS {:.2}°)",
                 saved.inner_radius_mm, saved.outer_radius_mm, saved.pitch_um, saved.residual_rms_deg
@@ -210,7 +210,7 @@ impl LaserDiscApp {
         let (p_arc, c_arc, r_arc) = (Arc::clone(&progress), Arc::clone(&cancel_flag), Arc::clone(&result));
         let fallback_sectors = self.settings.total_sectors;
 
-        self.status_text = format!("Универсальная зональная калибровка диска в приводе {drive}...");
+        self.status_text = format!("RTK-автокалибровка диска в приводе {drive}...");
         self.calibration_job = Some(CalibrationJob { progress, cancel_flag, result });
 
         thread::spawn(move || {
@@ -306,7 +306,7 @@ impl eframe::App for LaserDiscApp {
                     self.settings.channel_bit_length_nm = 133.33;
                     self.settings.pitch_linear = cal.pitch_linear;
                     self.settings.pitch_quadratic = cal.pitch_quadratic;
-                    self.settings.pitch_cubic = 0.0;
+                    self.settings.pitch_cubic = cal.pitch_cubic;
                     let _ = save_calibration_file(&cal);
                     let summary = format!(
                         "Калибровка применена ({}, {:.0} об/мин, {} точек): r_in={:.5} мм, r_out={:.5} мм, шаг={:.5} мкм, RMS={:.2}°",
@@ -342,9 +342,9 @@ impl eframe::App for LaserDiscApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("LaserDiscArt v1.4 (Rust) — Лазерный прожиг фото на CD/DVD");
+                    ui.heading("LaserDiscArt v2.0 (Rust) — Лазерный прожиг фото на CD/DVD");
                     let mode_tag = if self.is_hq_shown { "Полный предпросмотр (с дизерингом)" } else { "Быстрый предпросмотр (без дизеринга)" };
-                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • Универсальная калибровка • {mode_tag}")).small().weak());
+                    ui.label(egui::RichText::new(format!("PLDS DVD+-RW DU-8A5LH • RTK-автокалибровка v2.0 • {mode_tag}")).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if self.preview_mode == PreviewMode::RealisticSurface { "Вид: Поверхность диска" } else { "Вид: Ч/Б маска лазера" };
