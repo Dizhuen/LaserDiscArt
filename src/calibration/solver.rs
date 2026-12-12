@@ -357,8 +357,14 @@ fn extract_burst_phase_quad_clock(ta: &[f64], tb: &[f64], t_approx: f64) -> Opti
         }
         if active < 5 { return None; }
     }
-    let mut clock_res: Vec<f64> = (0..n).filter(|&i| w[i] > 0.1).map(|i| (t_arr[i] - (c0 + t_lin * k_arr[i] + t_quad * k_arr[i] * k_arr[i])).abs()).collect();
-    if clock_res.len() < 5 { return None; }
+    let signed_res: Vec<f64> = (0..n)
+        .filter(|&i| w[i] > 0.1)
+        .map(|i| t_arr[i] - (c0 + t_lin * k_arr[i] + t_quad * k_arr[i] * k_arr[i]))
+        .collect();
+    if signed_res.len() < 5 { return None; }
+    let med_res = percentile(&signed_res, 50.0);
+    c0 += med_res;
+    let mut clock_res: Vec<f64> = signed_res.iter().map(|&r| (r - med_res).abs()).collect();
     clock_res.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     if percentile_sorted(&clock_res, 50.0) > 0.025 * t_lin { return None; }
     let mut phis = Vec::with_capacity(tb.len());
@@ -661,7 +667,7 @@ pub fn solve_full_poly_lm_warm(
     let mut params = solve_von_mises_pre_lm(obs, total_sectors, init_params, poly_order);
     let n_active = 2 + poly_order.min(3);
     let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
-    let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
+    let reg = [0.0, 0.0, 2e2, 6e2, 2e3];
     let w0: Vec<f64> = obs
         .iter()
         .map(|o| {
@@ -854,7 +860,7 @@ pub fn solve_von_mises_pre_lm(obs: &[PhaseObs], total_sectors: usize, init_param
     let mut params = init_params;
     let n_active = 2 + poly_order.min(3);
     let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
-    let reg = [0.0, 0.0, 1.5e3, 4e3, 1.2e4];
+    let reg = [0.0, 0.0, 1.5e2, 5e2, 1.5e3];
     let w0: Vec<f64> = obs.iter().map(|o| { let s = o.sigma.max(0.002); 1.0 / (s * s) }).collect();
     let mut lam = 1e-2_f64;
     for _it in 0..10 {
@@ -908,7 +914,7 @@ pub fn predict_next_safe_lba(obs: &[PhaseObs], total_sectors: usize, params: &[f
     if min_next >= n_end || obs.len() < 8 { return (((n_start + ((cur_dn as f64) * 1.55) as usize) / 16) * 16).min(n_end); }
     let n_active = 2 + poly_order.min(3);
     let eps = [1e-5, 1e-5, 1e-6, 1e-6, 1e-6];
-    let reg = [0.0, 0.0, 2e3, 5e3, 1.5e4];
+    let reg = [0.0, 0.0, 2e2, 6e2, 2e3];
     let pred = eval_spiral_predictions(obs, total_sectors, params);
     let mut jac_cols = Vec::with_capacity(n_active);
     for j in 0..n_active {
@@ -1269,6 +1275,37 @@ pub fn eliminate_dual_rpm_latency(
     let phi_geom = (phi1 - w1 * delta_l_s).rem_euclid(TWO_PI);
     let sig_geom = ((w2 * sig1).powi(2) + (w1 * sig2).powi(2)).sqrt() / dw.abs();
     Some((phi_geom, sig_geom.max(0.001), delta_l_s * 1000.0))
+}
+
+pub fn estimate_and_remove_latency_slope(
+    obs: &mut [PhaseObs],
+    dual_anchors: &[(usize, usize, f64, f64)],
+    period1_s: f64,
+) -> Option<f64> {
+    if dual_anchors.len() < 2 || !(0.004..=0.15).contains(&period1_s) {
+        return None;
+    }
+    let approx_r_mm = |lba: usize| -> f64 {
+        (24.0_f64 * 24.0 + (0.00074 / std::f64::consts::PI) * SEC_MM_NOM * (lba as f64)).sqrt()
+    };
+    let (mut sxx, mut sxy) = (0.0_f64, 0.0_f64);
+    for &(na, nb, dl_ms, sig_g) in dual_anchors {
+        let dr = approx_r_mm(nb) - approx_r_mm(na);
+        if dr.abs() < 0.25 { continue; }
+        let w = 1.0 / sig_g.max(0.005).powi(2);
+        sxx += w * dr * dr;
+        sxy += w * dr * (dl_ms * 1e-3);
+    }
+    if sxx < 1e-6 {
+        return None;
+    }
+    let slope_s_per_mm = (sxy / sxx).clamp(-5e-4, 5e-4);
+    let w1 = TWO_PI / period1_s;
+    for o in obs.iter_mut() {
+        let dr = approx_r_mm(o.nb) - approx_r_mm(o.na);
+        o.phi = (o.phi - w1 * slope_s_per_mm * dr).rem_euclid(TWO_PI);
+    }
+    Some(slope_s_per_mm * 1000.0)
 }
 
 #[cfg(test)]
