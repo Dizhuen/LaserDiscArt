@@ -1,0 +1,287 @@
+use crate::models::{DiscMediaType, DitheringMode, PreviewMode, RenderSettings};
+use std::sync::Arc;
+
+const BAYER_4X4: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
+
+pub struct SourcePhoto { pub width: usize, pub height: usize, pub rgba: Vec<u8> }
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct ImageLayer {
+    pub id: u64,
+    pub name: String,
+    pub photo: Arc<SourcePhoto>,
+    pub visible: bool,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub rotation_deg: f32,
+    pub mirror_horizontal: bool,
+    pub opacity: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LutPixel {
+    kind: u8,
+    grid_idx: u32,
+    sheen: u8,
+}
+
+pub struct DiscMaskLut {
+    size: usize,
+    media_type: DiscMediaType,
+    r_in: f64,
+    r_out: f64,
+    cov: f32,
+    pixels: Vec<LutPixel>,
+}
+
+impl DiscMaskLut {
+    pub fn matches(&self, size: usize, media_type: DiscMediaType, s: &RenderSettings) -> bool {
+        self.size == size
+            && self.media_type == media_type
+            && (self.r_in - s.inner_radius_mm).abs() < 1e-6
+            && (self.r_out - s.outer_radius_mm).abs() < 1e-6
+            && (self.cov - s.coverage_percent).abs() < 1e-3
+    }
+
+    pub fn build(size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Self {
+        let mut pixels = vec![LutPixel { kind: 0, grid_idx: 0, sheen: 0 }; size * size];
+        let half = (size as f64) * 0.5;
+        let mm_per_px = 60.0 / half;
+        let (data_in, data_out) = (s.inner_radius_mm, s.outer_radius_mm);
+        let cov_r = (data_in * data_in + (data_out * data_out - data_in * data_in) * (s.coverage_percent as f64 / 100.0)).sqrt();
+
+        for y in 0..size {
+            let y_mm = (half - y as f64) * mm_per_px;
+            for x in 0..size {
+                let x_mm = (x as f64 - half) * mm_per_px;
+                let r = (x_mm * x_mm + y_mm * y_mm).sqrt();
+                let idx = y * size + x;
+                if r > 60.0 || r < 7.5 { continue; }
+                if r < 22.0 {
+                    let v = if (16.5..=17.3).contains(&r) { 110u8 } else { 42u8 };
+                    pixels[idx] = LutPixel { kind: 1, grid_idx: 0, sheen: v };
+                    continue;
+                }
+                let sheen = ((0.5 + 0.5 * (2.0 * y_mm.atan2(x_mm) - 0.8).cos()) * 255.0) as u8;
+                if (r - data_in).abs() < 0.3 || (r - data_out).abs() < 0.3 {
+                    pixels[idx] = LutPixel { kind: 4, grid_idx: 0, sheen };
+                    continue;
+                }
+                let gx = (half + (x_mm / data_out) * half) as isize;
+                let gy = (half - (y_mm / data_out) * half) as isize;
+                if r >= data_in && r <= cov_r && gx >= 0 && gx < size as isize && gy >= 0 && gy < size as isize {
+                    pixels[idx] = LutPixel { kind: 3, grid_idx: ((gy as usize) * size + (gx as usize)) as u32, sheen };
+                } else {
+                    pixels[idx] = LutPixel { kind: 2, grid_idx: 0, sheen };
+                }
+            }
+        }
+        Self { size, media_type, r_in: s.inner_radius_mm, r_out: s.outer_radius_mm, cov: s.coverage_percent, pixels }
+    }
+
+    pub fn render_rgba(&self, tone_grid: &[u8], preview_mode: PreviewMode) -> Vec<u8> {
+        let mut rgba = vec![0u8; self.size * self.size * 4];
+        let is_cd = self.media_type == DiscMediaType::CdR;
+        let binary = preview_mode == PreviewMode::BinaryMask;
+
+        for (i, lp) in self.pixels.iter().enumerate() {
+            let p = i * 4;
+            match lp.kind {
+                0 => {}
+                1 => {
+                    let v = lp.sheen;
+                    rgba[p] = v; rgba[p + 1] = v + 6; rgba[p + 2] = v + 12; rgba[p + 3] = 215;
+                }
+                4 => {
+                    rgba[p] = 120; rgba[p + 1] = 190; rgba[p + 2] = 255; rgba[p + 3] = 255;
+                }
+                2 => {
+                    if binary {
+                        rgba[p] = 48; rgba[p + 1] = 38; rgba[p + 2] = 35; rgba[p + 3] = 255;
+                    } else {
+                        let s = lp.sheen as u32;
+                        if is_cd {
+                            rgba[p] = (46 + (s * 24) / 255) as u8;
+                            rgba[p + 1] = (96 + (s * 24) / 255) as u8;
+                            rgba[p + 2] = (115 + (s * 32) / 255) as u8;
+                        } else {
+                            rgba[p] = (68 + (s * 24) / 255) as u8;
+                            rgba[p + 1] = (44 + (s * 24) / 255) as u8;
+                            rgba[p + 2] = (112 + (s * 32) / 255) as u8;
+                        }
+                        rgba[p + 3] = 255;
+                    }
+                }
+                _ => {
+                    let tone = tone_grid[lp.grid_idx as usize];
+                    if binary {
+                        rgba[p] = tone; rgba[p + 1] = tone; rgba[p + 2] = tone; rgba[p + 3] = 255;
+                    } else {
+                        let t = tone as u32;
+                        let s = lp.sheen as u32;
+                        if is_cd {
+                            rgba[p] = (34 + (t * 92) / 255 + (s * 32) / 255).min(255) as u8;
+                            rgba[p + 1] = (86 + (t * 104) / 255 + (s * 34) / 255).min(255) as u8;
+                            rgba[p + 2] = (112 + (t * 98) / 255 + (s * 30) / 255).min(255) as u8;
+                        } else {
+                            rgba[p] = (58 + (t * 118) / 255 + (s * 28) / 255).min(255) as u8;
+                            rgba[p + 1] = (34 + (t * 102) / 255 + (s * 26) / 255).min(255) as u8;
+                            rgba[p + 2] = (108 + (t * 108) / 255 + (s * 36) / 255).min(255) as u8;
+                        }
+                        rgba[p + 3] = 255;
+                    }
+                }
+            }
+        }
+        rgba
+    }
+}
+
+pub fn build_fast_gray_grid(layers: &[ImageLayer], grid_size: usize, s: &RenderSettings) -> Vec<u8> {
+    if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
+    let gray = composite_layers_grayscale(layers, grid_size, s);
+    gray.into_iter().map(|v| v.clamp(0.0, 255.0) as u8).collect()
+}
+
+pub fn build_tone_grid(layers: &[ImageLayer], grid_size: usize, media_type: DiscMediaType, s: &RenderSettings) -> Vec<u8> {
+    if s.calibration_mode { return build_calibration_pattern(grid_size, s); }
+    let gray = composite_layers_grayscale(layers, grid_size, s);
+    let levels = if media_type == DiscMediaType::CdR && s.cd_four_level { 4 } else { 2 };
+    quantize_and_dither(&gray, grid_size, s.dithering, levels)
+}
+
+pub fn build_calibration_pattern(size: usize, s: &RenderSettings) -> Vec<u8> {
+    let mut grid = vec![0u8; size * size];
+    let half = (size as f64) * 0.5;
+    let (outer_r, inner_r) = (s.outer_radius_mm, s.inner_radius_mm);
+    let mid_r = 0.5 * (inner_r + outer_r);
+    let mm_per_px = outer_r / half;
+    for y in 0..size {
+        let y_mm = (half - y as f64) * mm_per_px;
+        for x in 0..size {
+            let x_mm = (x as f64 - half) * mm_per_px;
+            let r = (x_mm * x_mm + y_mm * y_mm).sqrt();
+            if r < inner_r || r > outer_r { continue; }
+            let mut ang = y_mm.atan2(x_mm).to_degrees();
+            if ang < 0.0 { ang += 360.0; }
+            let on_ring = (r - (inner_r + 3.0)).abs() < 0.45
+                || (r - mid_r).abs() < 0.45
+                || (r - (outer_r - 3.0)).abs() < 0.45;
+            let arc90 = r * (((ang + 45.0) % 90.0 - 45.0).abs().to_radians());
+            let arc45 = r * (((ang + 22.5) % 45.0 - 22.5).abs().to_radians());
+            let on_marker = (36.0..=46.0).contains(&r) && (4.0..=14.0).contains(&ang);
+            if on_ring || arc90 < 1.2 || arc45 < 0.45 || on_marker {
+                grid[y * size + x] = 255;
+            }
+        }
+    }
+    grid
+}
+
+fn composite_layers_grayscale(layers: &[ImageLayer], size: usize, s: &RenderSettings) -> Vec<f32> {
+    let mut comp = vec![0.0f32; size * size];
+    if layers.is_empty() { return comp; }
+
+    let half = (size as f32) * 0.5;
+    let r_in_sq = ((s.inner_radius_mm / s.outer_radius_mm) as f32).powi(2);
+
+    for layer in layers {
+        if !layer.visible || layer.opacity <= 0.001 { continue; }
+        let src = &layer.photo;
+        let sw = src.width as isize;
+        let sh = src.height as isize;
+        let inv_scale = ((src.width.min(src.height) as f32) / (size as f32)) / layer.scale.max(0.05);
+        let rad = -layer.rotation_deg.to_radians();
+        let (cos_a, sin_a) = (rad.cos() * inv_scale, rad.sin() * inv_scale);
+        let (off_x, off_y) = (layer.offset_x * half, layer.offset_y * half);
+        let half_sw = (src.width as f32) * 0.5;
+        let half_sh = (src.height as f32) * 0.5;
+        let mirror = layer.mirror_horizontal;
+        let layer_op = layer.opacity;
+
+        for y in 0..size {
+            let ny = (y as f32 - half) / half;
+            let ny_sq = ny * ny;
+            let dy = (y as f32 - half) - off_y;
+            let row_off = y * size;
+            for x in 0..size {
+                let nx = (x as f32 - half) / half;
+                let r_sq = nx * nx + ny_sq;
+                if r_sq < r_in_sq || r_sq > 1.0 { continue; }
+                let mut dx = (x as f32 - half) - off_x;
+                if mirror { dx = -dx; }
+                let ix = (dx * cos_a - dy * sin_a + half_sw).floor() as isize;
+                let iy = (dx * sin_a + dy * cos_a + half_sh).floor() as isize;
+                if ix < 0 || ix >= sw || iy < 0 || iy >= sh { continue; }
+                let idx = ((iy as usize) * src.width + (ix as usize)) * 4;
+                let alpha = (src.rgba[idx + 3] as f32 / 255.0) * layer_op;
+                if alpha <= 0.001 { continue; }
+                let lum = (0.2126 * src.rgba[idx] as f32 + 0.7152 * src.rgba[idx + 1] as f32 + 0.0722 * src.rgba[idx + 2] as f32) / 255.0;
+                let dst = &mut comp[row_off + x];
+                *dst = lum * alpha + (*dst) * (1.0 - alpha);
+            }
+        }
+    }
+
+    let brightness = s.brightness / 100.0;
+    let contrast = ((100.0 + s.contrast) / 100.0).powi(2);
+    let inv_gamma = 1.0 / s.gamma.clamp(0.2, 4.0);
+    let invert = s.invert;
+    for v in &mut comp {
+        let mut lum = ((*v - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0).powf(inv_gamma);
+        if invert { lum = 1.0 - lum; }
+        *v = lum * 255.0;
+    }
+    comp
+}
+
+#[inline]
+fn quantize_val(v: f32, step: f32) -> u8 {
+    ((v.clamp(0.0, 255.0) / step).round() * step).clamp(0.0, 255.0) as u8
+}
+
+fn quantize_and_dither(gray: &[f32], size: usize, mode: DitheringMode, levels: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size * size];
+    let step = 255.0 / ((levels - 1) as f32);
+    match mode {
+        DitheringMode::Threshold => { for (d, &v) in out.iter_mut().zip(gray.iter()) { *d = quantize_val(v, step); } return out; }
+        DitheringMode::Bayer4x4 => {
+            for y in 0..size { for x in 0..size { out[y * size + x] = quantize_val(gray[y * size + x] + ((BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5) * step, step); } }
+            return out;
+        }
+        DitheringMode::FloydSteinberg | DitheringMode::Atkinson => {}
+    }
+    let mut buf = gray.to_vec();
+    let atkinson = mode == DitheringMode::Atkinson;
+    let sz = size as isize;
+    let add = |b: &mut [f32], x: isize, y: isize, d: f32| { if x >= 0 && x < sz && y >= 0 && y < sz { b[(y as usize) * size + (x as usize)] += d; } };
+    for y in 0..size {
+        let rev = (y & 1) == 1;
+        let dx: isize = if rev { -1 } else { 1 };
+        let mut x: isize = if rev { sz - 1 } else { 0 };
+        let end: isize = if rev { -1 } else { sz };
+        while x != end {
+            let idx = y * size + (x as usize);
+            let old = buf[idx].clamp(0.0, 255.0);
+            let q = quantize_val(old, step);
+            out[idx] = q;
+            let err = old - (q as f32);
+            let yi = y as isize;
+            if atkinson {
+                let e = err * (1.0 / 8.0);
+                add(&mut buf, x + dx, yi, e); add(&mut buf, x + 2 * dx, yi, e);
+                add(&mut buf, x - dx, yi + 1, e); add(&mut buf, x, yi + 1, e);
+                add(&mut buf, x + dx, yi + 1, e); add(&mut buf, x, yi + 2, e);
+            } else {
+                add(&mut buf, x + dx, yi, err * (7.0 / 16.0));
+                add(&mut buf, x - dx, yi + 1, err * (3.0 / 16.0));
+                add(&mut buf, x, yi + 1, err * (5.0 / 16.0));
+                add(&mut buf, x + dx, yi + 1, err * (1.0 / 16.0));
+            }
+            x += dx;
+        }
+    }
+    out
+}
