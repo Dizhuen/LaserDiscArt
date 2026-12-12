@@ -43,7 +43,7 @@ pub fn load_saved_calibration() -> Option<CalibrationResult> {
             map.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
-    Some(CalibrationResult {
+    let res = CalibrationResult {
         drive_model: map.get("drive_model")?.clone(),
         rpm: map.get("rpm")?.parse().ok()?,
         steps_used: map.get("steps_used")?.parse().ok()?,
@@ -53,7 +53,14 @@ pub fn load_saved_calibration() -> Option<CalibrationResult> {
         pitch_linear: map.get("pitch_linear")?.parse().ok()?,
         pitch_quadratic: map.get("pitch_quadratic")?.parse().ok()?,
         residual_rms_deg: map.get("residual_rms_deg")?.parse().ok()?,
-    })
+    };
+    if !(21.5..=26.5).contains(&res.inner_radius_mm)
+        || !(50.0..=59.5).contains(&res.outer_radius_mm)
+        || res.residual_rms_deg > 25.0
+    {
+        return None;
+    }
+    Some(res)
 }
 
 #[cfg(windows)]
@@ -344,6 +351,12 @@ pub fn run_auto_calibration(
     } else {
         "Зональный IRLS"
     };
+
+    if !(21.5..=26.5).contains(&r_in) || !(50.0..=59.5).contains(&r_out) || rms_deg > 25.0 {
+        return Err(format!(
+            "Калибровка дала физически некорректный результат (r_in={r_in:.3} мм, r_out={r_out:.3} мм, RMS={rms_deg:.1}°, точек={inliers}). Повторите калибровку."
+        ));
+    }
 
     Ok(CalibrationResult {
         drive_model: format!("{model} [{speed_mode}]"),
