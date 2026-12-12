@@ -13,7 +13,7 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LaserDiscArt v5.0")
+            .with_title("LaserDiscArt v10.0")
             .with_inner_size([1340.0, 860.0])
             .with_min_inner_size([1060.0, 700.0])
             .with_drag_and_drop(true),
