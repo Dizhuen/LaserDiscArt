@@ -1,0 +1,255 @@
+use crate::geometry::{build_dvd_payload_bit_offsets, SpiralGeometry};
+use crate::models::{
+    DiscMediaType, RenderSettings, CD_BYTES_PER_SECTOR, CD_SECTORS_PER_SECOND, DVD_BYTES_PER_SECTOR, DVD_CHANNEL_BITS_PER_SECTOR,
+    DVD_BRIDGE_BYTE, DVD_CLUSTERED_BYTE, DVD_DISPERSED_BYTE, ISO9660_HEADER_SECTORS,
+};
+use rayon::prelude::*;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+pub struct DvdScrambler { keystreams: [[u8; DVD_BYTES_PER_SECTOR]; 16] }
+impl DvdScrambler {
+    const PRESETS: [u16; 16] = [0x0001, 0x5500, 0x0002, 0x2A00, 0x0004, 0x5400, 0x0008, 0x2800, 0x0010, 0x5000, 0x0020, 0x2001, 0x0040, 0x4002, 0x0080, 0x0005];
+    pub fn new() -> Self {
+        let mut keystreams = [[0u8; DVD_BYTES_PER_SECTOR]; 16];
+        for (p, &preset) in Self::PRESETS.iter().enumerate() {
+            let mut reg = preset;
+            for k in 0..DVD_BYTES_PER_SECTOR {
+                keystreams[p][k] = (reg & 0xFF) as u8;
+                for _ in 0..8 { let fb = ((reg >> 14) ^ (reg >> 10)) & 1; reg = ((reg << 1) & 0x7FFF) | fb; }
+            }
+        }
+        Self { keystreams }
+    }
+    #[inline]
+    pub fn keystream_for_lba(&self, lba: usize) -> &[u8; DVD_BYTES_PER_SECTOR] { &self.keystreams[(lba >> 4) & 0x0F] }
+}
+
+pub fn build_minimal_iso9660_header(volume_label: &str, total_sectors: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; ISO9660_HEADER_SECTORS * DVD_BYTES_PER_SECTOR];
+    let label: String = volume_label.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).take(32).collect();
+    let label = if label.is_empty() { "LASER_DISC_ART" } else { &label };
+    let fill_ascii = |b: &mut [u8], off: usize, len: usize, text: &str| {
+        for x in &mut b[off..off + len] { *x = b' '; }
+        let n = text.len().min(len);
+        b[off..off + n].copy_from_slice(&text.as_bytes()[..n]);
+    };
+    let wb16 = |b: &mut [u8], o: usize, v: u16| { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); b[o + 2..o + 4].copy_from_slice(&v.to_be_bytes()); };
+    let wb32 = |b: &mut [u8], o: usize, v: u32| { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); b[o + 4..o + 8].copy_from_slice(&v.to_be_bytes()); };
+
+    let pvd = 16 * 2048;
+    buf[pvd] = 0x01; buf[pvd + 1..pvd + 6].copy_from_slice(b"CD001"); buf[pvd + 6] = 0x01;
+    fill_ascii(&mut buf, pvd + 8, 32, "LASERDISCART");
+    fill_ascii(&mut buf, pvd + 40, 32, label);
+    wb32(&mut buf, pvd + 80, total_sectors); wb16(&mut buf, pvd + 120, 1); wb16(&mut buf, pvd + 124, 1); wb16(&mut buf, pvd + 128, 2048); wb32(&mut buf, pvd + 132, 10);
+    buf[pvd + 140..pvd + 144].copy_from_slice(&18u32.to_le_bytes());
+    buf[pvd + 148..pvd + 152].copy_from_slice(&19u32.to_be_bytes());
+    let root = pvd + 156;
+    buf[root] = 34; wb32(&mut buf, root + 2, 20); wb32(&mut buf, root + 10, 2048);
+    buf[root + 18..root + 25].copy_from_slice(&[126, 12, 11, 0, 0, 0, 0]);
+    buf[root + 25] = 0x02; wb16(&mut buf, root + 28, 1); buf[root + 32] = 1;
+    fill_ascii(&mut buf, pvd + 190, 128, label);
+    fill_ascii(&mut buf, pvd + 318, 128, "LASERDISCART RUST ENGINE");
+    fill_ascii(&mut buf, pvd + 446, 128, "PLDS DU-8A5LH / IMGBURN");
+    fill_ascii(&mut buf, pvd + 574, 128, "LASERDISCART 1.4");
+    buf[pvd + 813..pvd + 829].copy_from_slice(b"2026121100000000");
+    buf[pvd + 830..pvd + 846].copy_from_slice(b"2026121100000000");
+    buf[pvd + 881] = 0x01;
+    let term = 17 * 2048; buf[term] = 0xFF; buf[term + 1..term + 6].copy_from_slice(b"CD001"); buf[term + 6] = 0x01;
+    let lp = 18 * 2048; buf[lp] = 1; buf[lp + 2..lp + 6].copy_from_slice(&20u32.to_le_bytes()); buf[lp + 6..lp + 8].copy_from_slice(&1u16.to_le_bytes());
+    let mp = 19 * 2048; buf[mp] = 1; buf[mp + 2..mp + 6].copy_from_slice(&20u32.to_be_bytes()); buf[mp + 6..mp + 8].copy_from_slice(&1u16.to_be_bytes());
+    let rd = 20 * 2048;
+    for (idx, id) in [(0usize, 0x00u8), (34usize, 0x01u8)] {
+        let o = rd + idx; buf[o] = 34; wb32(&mut buf, o + 2, 20); wb32(&mut buf, o + 10, 2048);
+        buf[o + 18..o + 25].copy_from_slice(&[126, 12, 11, 0, 0, 0, 0]);
+        buf[o + 25] = 0x02; wb16(&mut buf, o + 28, 1); buf[o + 32] = 1; buf[o + 33] = id;
+    }
+    buf
+}
+
+pub fn generate_dvd_iso(
+    output_path: &Path, tone_grid: &[u8], grid_size: usize, media_type: DiscMediaType,
+    settings: &RenderSettings, progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let geometry = SpiralGeometry::new(media_type, settings);
+    let scrambler = DvdScrambler::new();
+    let bit_offsets = build_dvd_payload_bit_offsets();
+    let sector_length_mm = (DVD_CHANNEL_BITS_PER_SECTOR as f64) * (settings.channel_bit_length_nm * 1e-6);
+    let max_sectors = settings.usable_sectors.min(settings.total_sectors);
+    let raw_target = ((max_sectors as f64) * (settings.coverage_percent.clamp(10.0, 100.0) as f64) / 100.0) as usize;
+    let target_sectors = ((raw_target / 16) * 16).max(64);
+    progress_den.store(target_sectors as u64, Ordering::Relaxed);
+    progress_num.store(0, Ordering::Relaxed);
+
+    let file = File::create(output_path).map_err(|e| format!("Не удалось создать ISO: {e}"))?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    let start_lba = if settings.include_iso9660 {
+        let hdr = build_minimal_iso9660_header(&settings.volume_label, target_sectors as u32);
+        writer.write_all(&hdr).map_err(|e| format!("Ошибка записи ISO9660: {e}"))?;
+        ISO9660_HEADER_SECTORS
+    } else { 0 };
+
+    let half_grid = (grid_size as f64) * 0.5;
+    let inv_outer_r = half_grid / geometry.r_out;
+    let use_bridge = settings.use_dsv_bridge;
+    const BATCH: usize = 1024;
+    let mut batch_buf = vec![0u8; BATCH * DVD_BYTES_PER_SECTOR];
+
+    let mut lba_base = start_lba;
+    while lba_base < target_sectors {
+        if cancel_flag.load(Ordering::Relaxed) { return Err("Операция отменена пользователем.".to_string()); }
+        let count = BATCH.min(target_sectors - lba_base);
+        let active = &mut batch_buf[..count * DVD_BYTES_PER_SECTOR];
+        active.par_chunks_mut(DVD_BYTES_PER_SECTOR).enumerate().for_each(|(i, sector_out)| {
+            let lba = lba_base + i;
+            let ks = scrambler.keystream_for_lba(lba);
+            let sector_start_mm = (lba as f64) * sector_length_mm;
+            const SUB: usize = 8;
+            let sub_len = sector_length_mm / (SUB as f64);
+            let (mut seg_r, mut seg_th) = ([0.0f64; SUB + 1], [0.0f64; SUB + 1]);
+            for s in 0..=SUB { let (r, th) = geometry.arc_length_to_polar(sector_start_mm + (s as f64) * sub_len); seg_r[s] = r; seg_th[s] = th; }
+            let mut prev_q = 0u8;
+            for k in 0..DVD_BYTES_PER_SECTOR {
+                let seg_pos = (bit_offsets[k] as f64 / DVD_CHANNEL_BITS_PER_SECTOR as f64) * (SUB as f64);
+                let idx = (seg_pos as usize).min(SUB - 1);
+                let t = seg_pos - (idx as f64);
+                let r = seg_r[idx] + t * (seg_r[idx + 1] - seg_r[idx]);
+                let th = seg_th[idx] + t * (seg_th[idx + 1] - seg_th[idx]);
+                let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
+                let py = (half_grid - r * th.sin() * inv_outer_r) as isize;
+                let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
+                let mut q = if tone >= 128 { DVD_CLUSTERED_BYTE } else { DVD_DISPERSED_BYTE };
+                if use_bridge && q == DVD_CLUSTERED_BYTE && prev_q != DVD_CLUSTERED_BYTE && prev_q != DVD_BRIDGE_BYTE { q = DVD_BRIDGE_BYTE; }
+                prev_q = q;
+                sector_out[k] = q ^ ks[k];
+            }
+        });
+        writer.write_all(active).map_err(|e| format!("Ошибка записи ISO: {e}"))?;
+        lba_base += count;
+        progress_num.store(lba_base as u64, Ordering::Relaxed);
+    }
+    writer.flush().map_err(|e| format!("Ошибка сброса буфера: {e}"))?;
+    Ok(())
+}
+
+pub struct CdCircPreCompensator { rings: [[u8; 128]; 24], head: usize }
+impl CdCircPreCompensator {
+    const PRE_DELAYS: [usize; 24] = [105, 102, 81, 78, 43, 40, 19, 16, 97, 94, 73, 70, 35, 32, 11, 8, 89, 86, 65, 62, 27, 24, 3, 0];
+    pub fn new() -> Self { Self { rings: [[0u8; 128]; 24], head: 0 } }
+    #[inline]
+    pub fn process_frame(&mut self, desired: &[u8], out: &mut [u8]) {
+        for lane in 0..24 {
+            let d = Self::PRE_DELAYS[lane];
+            if d == 0 { out[lane] = desired[lane]; }
+            else { self.rings[lane][(self.head + d) & 127] = desired[lane]; out[lane] = self.rings[lane][self.head]; }
+        }
+        self.head = (self.head + 1) & 127;
+    }
+}
+
+pub fn generate_cd_bin_cue(
+    cue_path: &Path, tone_grid: &[u8], grid_size: usize, settings: &RenderSettings,
+    progress_num: &Arc<AtomicU64>, progress_den: &Arc<AtomicU64>, cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    const TWO: [u8; 2] = [0xAA, 0x0D];
+    const FOUR: [u8; 4] = [0xAA, 0x63, 0x10, 0x0D];
+    let bin_path: PathBuf = cue_path.with_extension("bin");
+    let bin_name = bin_path.file_name().and_then(|s| s.to_str()).unwrap_or("laser_art_cd.bin");
+    let geometry = SpiralGeometry::new(DiscMediaType::CdR, settings);
+    let sector_length_mm = settings.linear_velocity_mm_s / CD_SECTORS_PER_SECOND;
+    let max_sectors = settings.usable_sectors.min(settings.total_sectors);
+    let target_sectors = (((max_sectors as f64) * (settings.coverage_percent.clamp(10.0, 100.0) as f64) / 100.0) as usize).max(150);
+    progress_den.store(target_sectors as u64, Ordering::Relaxed);
+    progress_num.store(0, Ordering::Relaxed);
+
+    let file = File::create(&bin_path).map_err(|e| format!("Не удалось создать BIN: {e}"))?;
+    let mut writer = BufWriter::with_capacity(2 * 1024 * 1024, file);
+    let mut circ = if settings.use_circ_precomp { Some(CdCircPreCompensator::new()) } else { None };
+    let half_grid = (grid_size as f64) * 0.5;
+    let inv_outer_r = half_grid / geometry.r_out;
+    let (mut sector_raw, mut sector_out) = ([0u8; CD_BYTES_PER_SECTOR], [0u8; CD_BYTES_PER_SECTOR]);
+
+    for lba in 0..target_sectors {
+        if (lba & 255) == 0 {
+            if cancel_flag.load(Ordering::Relaxed) { return Err("Операция отменена пользователем.".to_string()); }
+            progress_num.store(lba as u64, Ordering::Relaxed);
+        }
+        let start_mm = (lba as f64) * sector_length_mm;
+        let (r0, th0) = geometry.arc_length_to_polar(start_mm);
+        let (r1, th1) = geometry.arc_length_to_polar(start_mm + sector_length_mm);
+        for k in 0..CD_BYTES_PER_SECTOR {
+            let frac = (k as f64 + 0.5) / (CD_BYTES_PER_SECTOR as f64);
+            let r = r0 + frac * (r1 - r0);
+            let th = th0 + frac * (th1 - th0);
+            let px = (half_grid + r * th.cos() * inv_outer_r) as isize;
+            let py = (half_grid - r * th.sin() * inv_outer_r) as isize;
+            let tone = if px >= 0 && px < grid_size as isize && py >= 0 && py < grid_size as isize { tone_grid[(py as usize) * grid_size + (px as usize)] } else { 0 };
+            sector_raw[k] = if settings.cd_four_level { FOUR[(tone >> 6) as usize] } else if tone >= 128 { TWO[1] } else { TWO[0] };
+        }
+        if let Some(ref mut c) = circ {
+            for f in 0..98 { let off = f * 24; c.process_frame(&sector_raw[off..off + 24], &mut sector_out[off..off + 24]); }
+            writer.write_all(&sector_out).map_err(|e| format!("Ошибка записи BIN: {e}"))?;
+        } else {
+            writer.write_all(&sector_raw).map_err(|e| format!("Ошибка записи BIN: {e}"))?;
+        }
+    }
+    writer.flush().map_err(|e| format!("Ошибка сброса буфера BIN: {e}"))?;
+    let cue = format!("FILE \"{bin_name}\" BINARY\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n");
+    std::fs::write(cue_path, cue.as_bytes()).map_err(|e| format!("Ошибка записи CUE: {e}"))?;
+    progress_num.store(target_sectors as u64, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn launch_imgburn(image_path: &Path, media_type: DiscMediaType) -> Result<String, String> {
+    let exe = [r"C:\Program Files (x86)\ImgBurn\ImgBurn.exe", r"C:\Program Files\ImgBurn\ImgBurn.exe"]
+        .iter().find(|p| Path::new(p).exists())
+        .ok_or_else(|| "ImgBurn не найден в Program Files. Откройте файл вручную в ImgBurn → «Write image file to disc».".to_string())?;
+    let speed = if media_type == DiscMediaType::CdR { "8x" } else { "4x" };
+    Command::new(exe).args(["/MODE", "WRITE", "/SRC"]).arg(image_path).args(["/SPEED", speed]).spawn()
+        .map_err(|e| format!("Не удалось запустить ImgBurn: {e}"))?;
+    Ok(format!("ImgBurn запущен ({speed}) с образом {}", image_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{build_dvd_payload_bit_offsets, SpiralGeometry};
+    use crate::models::{builtin_presets, DiscMediaType, RenderSettings};
+    #[test]
+    fn test_ecma267_scrambler_vectors() {
+        let sc = DvdScrambler::new();
+        assert_eq!(&sc.keystream_for_lba(0)[..8], &[0x01, 0x00, 0x22, 0x04, 0x04, 0x88, 0x98, 0x02]);
+        assert_eq!(sc.keystream_for_lba(0), sc.keystream_for_lba(15));
+        assert_ne!(sc.keystream_for_lba(0), sc.keystream_for_lba(16));
+    }
+    #[test]
+    fn test_dvd_bit_offsets() {
+        let offs = build_dvd_payload_bit_offsets();
+        assert_eq!(offs[0], 232);
+        assert_eq!(offs[2047], 35480);
+    }
+    #[test]
+    fn test_akita_preset_geometry() {
+        let presets = builtin_presets();
+        let akita = &presets[0];
+        assert_eq!(akita.id, "akita-dvdrw-ricohjpn-w11-01");
+        assert_eq!(akita.total_sectors, 2_295_104);
+        assert_eq!(akita.total_sectors % 16, 0);
+        let s = RenderSettings::from_preset(akita);
+        let g = SpiralGeometry::new(akita.media_type, &s);
+        assert!((g.avg_pitch_um() - 0.7400).abs() < 0.0005);
+    }
+    #[test]
+    fn test_circ_alignment() {
+        let mut comp = CdCircPreCompensator::new();
+        let mut out = [0u8; 24];
+        let mut seen = vec![[0u8; 24]; 120];
+        for f in 0..120 { comp.process_frame(&[(f as u8).wrapping_add(1); 24], &mut out); seen[f] = out; }
+        assert_eq!(seen[0][23], 1);
+        assert_eq!(seen[105][0], 1);
+    }
+}
